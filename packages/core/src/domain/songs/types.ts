@@ -30,9 +30,11 @@ export type LyricLineKind = "lyric" | "comment" | "directive" | "chord";
  * Break before this line (SongML AdjustSlideBreaks): "slide" = a blank
  * source line — written back as "" and splits the slide ONLY when
  * blank_is_slide_change is on; "bar" = || boundary (always a new slide);
+ * "barline" = a source line that was ONLY "||" — same boundary, but
+ * re-emitted as its own line rather than joined onto the next;
  * "inline" = | mid-line split — a new line WITHIN the same slide.
  */
-export type LineBreak = "none" | "slide" | "inline" | "bar";
+export type LineBreak = "none" | "slide" | "inline" | "bar" | "barline";
 
 export interface LyricLine {
   text: string;
@@ -49,6 +51,19 @@ export interface LyricLine {
    * (absent on lines created in the editor).
    */
   sourceLine?: number;
+  /**
+   * Verbatim separator source lines ("" blanks and bare "||" lines) that
+   * preceded this line, in order — only set when a single "" default won't
+   * reproduce the source (multiple separators, or a bare "||"). breakBefore
+   * is derived from the LAST separator.
+   */
+  sourceBreaks?: string[];
+  /**
+   * Verbatim "." chord-row source lines covering this lyric line (tabs and
+   * exact spacing kept — OpenSong stores <lyrics> verbatim), or the row's
+   * own source text on a standalone kind:"chord" orphan.
+   */
+  sourceChordRows?: string[];
 }
 
 export interface SongSection {
@@ -67,6 +82,27 @@ export interface SongSection {
   untagged?: boolean;
   /** A blank source line separated this section's `[header]` from the previous section. */
   leadingBlank?: boolean;
+  /** Verbatim separator lines (""/"||") preceding this header — re-emitted verbatim on export. */
+  leadingSeparators?: string[];
+  /** Verbatim separator lines (""/"||") trailing the last source line — EOF blanks. */
+  trailingSeparators?: string[];
+  /**
+   * Verbatim header line for a malformed `[…` header that failed
+   * ParseSectionLine (e.g. `[V1` unclosed). OpenSong keeps <lyrics>
+   * verbatim so the raw text survives; re-emitting it preserves the
+   * unnamed-section boundary instead of folding lines into the previous
+   * section.
+   */
+  rawHeader?: string;
+  /**
+   * Repeated `[label]` headers that dict-merged into this section, kept as
+   * `{ sourceLine, header }` so export can re-emit each block in place —
+   * OpenSong's dict merge is a parse-time view; the file keeps every `[C]`
+   * block where it was written (e.g. Faith is the Victory, I'll Fly Away).
+   */
+  repeatedHeaders?: { sourceLine: number; header: string; seps?: string[] | undefined }[];
+  /** Source line index of this section's first `[header]` — orders emitted runs. */
+  sourceLine?: number;
 }
 
 /**

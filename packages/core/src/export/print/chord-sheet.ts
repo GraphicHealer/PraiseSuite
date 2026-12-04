@@ -66,7 +66,8 @@ function sectionItems(section: SongSection, hideLang2 = false): Item[] {
     // Blank source lines become breakBefore on whatever follows — comments
     // and directives honor it too (OpenSong's empty-line gap applies to any
     // next element, so comments don't squish against the previous block).
-    const preBreak = line.breakBefore === "slide" || line.breakBefore === "bar";
+    const preBreak =
+      line.breakBefore === "slide" || line.breakBefore === "bar" || line.breakBefore === "barline";
     if (line.kind === "comment") { flush(); if (preBreak) out.push({ type: "blank" }); if (!line.text.startsWith(";")) out.push({ type: "comment", text: line.text }); continue; }
     if (line.kind === "directive") { flush(); if (preBreak) out.push({ type: "blank" }); if (line.text !== "") out.push({ type: "directive", text: line.text }); continue; }
     // Orphan "." row — standalone chords, no lyric text (blockHtml renders
@@ -78,7 +79,7 @@ function sectionItems(section: SongSection, hideLang2 = false): Item[] {
       continue;
     }
     if (line.kind !== "lyric") continue;
-    if ((line.breakBefore === "slide" || line.breakBefore === "bar") && pending) { flush(); out.push({ type: "blank" }); }
+    if ((line.breakBefore === "slide" || line.breakBefore === "bar" || line.breakBefore === "barline") && pending) { flush(); out.push({ type: "blank" }); }
     if (line.breakBefore === "inline" && pending) {
       const base = pending.text.length + 1; // "|" prints as a space
       pending.text += " " + line.text;
@@ -94,11 +95,15 @@ function sectionItems(section: SongSection, hideLang2 = false): Item[] {
 
 const HEADING_NAMES: Record<string, string> = { V: "Verse", P: "Pre-chorus", C: "Chorus", B: "Bridge", T: "Tag" };
 
-/** [V1] -> "Verse 1"; [C] -> "Chorus"; long labels pass through (SongML heading rule). */
+/**
+ * SongML Draw_HeadingLine rule: a leading V/P/C/B/T expands to its caption
+ * and the rest of the label follows — [V1] -> "Verse 1", [C] -> "Chorus",
+ * [VAssignments] -> "Verse Assignments" (Len > 1 strips the char, however
+ * long the label is).
+ */
 function headingName(label: string): string {
-  const letter = label.charAt(0).toUpperCase();
-  const name = HEADING_NAMES[letter];
-  if (name === undefined || label.length > 2) return label;
+  const name = HEADING_NAMES[label.charAt(0).toUpperCase()];
+  if (name === undefined) return label;
   return label.length > 1 ? `${name} ${label.slice(1)}` : name;
 }
 
@@ -272,7 +277,10 @@ function blockHtml(
       .join("");
     rows.push(`<tr class="ly">${pfxTd}${barTd}${tds}</tr>`);
   });
-  return `<table class="grp"${chorus ? ` data-chorus="1"` : ""} style="border-collapse:collapse">${rows.join("")}</table>`;
+  // Explicit tbody carries break-inside:avoid — paged.js only checks the
+  // TR's tbody/thead ancestor (not the wrapper div), so a page break between
+  // the chord row and its lyric row would split the pair without it.
+  return `<table class="grp"${chorus ? ` data-chorus="1"` : ""} style="border-collapse:collapse"><tbody style="break-inside:avoid">${rows.join("")}</tbody></table>`;
 }
 
 /**
@@ -299,8 +307,8 @@ export function chordSheetHtml(song: Song, opts: SheetOptions = {}): string {
   const title = cfg.capsSongTitle ? song.title.toUpperCase() : song.title;
   parts.push(
     `<div style="display:flex;align-items:baseline;justify-content:space-between;border-bottom:${cfg.borderThickness}px solid #888;padding-bottom:2pt">` +
-      `<span style="${roleCss(roles["title"])}">${esc(title)}</span>` +
-      `<span style="${roleCss(roles["author"])}">${esc(song.authors.join("; "))}</span>` +
+      `<span style="${roleCss(roles["title"])};white-space:nowrap">${esc(title)}</span>` +
+      `<span style="${roleCss(roles["author"])};white-space:nowrap;margin-left:1em">${esc(song.authors.join("; "))}</span>` +
     `</div>`,
   );
   // SongML "extra header" line(s), right-aligned in the copyright font:
@@ -405,7 +413,11 @@ export function chordSheetHtml(song: Song, opts: SheetOptions = {}): string {
             j++;
           }
         }
-        parts.push(`<div style="break-inside:avoid">${blockHtml(block, cfg, tr, capo, capoPrint, capoSharp, bilingual, chorus)}</div>`);
+        // data-break-inside + styled tbody: paged.js 0.4.3's CSS pass never
+        // populates dataset.breakInside, but breakInsideAvoidParentNode
+        // honors the attribute and the TR-overflow path honors a styled
+        // tbody — both keep a chord row glued to its lyric row.
+        parts.push(`<div data-break-inside="avoid" style="break-inside:avoid">${blockHtml(block, cfg, tr, capo, capoPrint, capoSharp, bilingual, chorus)}</div>`);
         i = j - 1;
       } else if (item.type === "blank") {
         parts.push(`<div style="height:${Math.round(lyricSize * 1.2)}pt"></div>`);
@@ -471,8 +483,8 @@ export function lyricsSheetPartsHtml(
   const title = cfg.capsSongTitle ? songTitle.toUpperCase() : songTitle;
   parts.push(
     `<div style="display:flex;align-items:baseline;justify-content:space-between;border-bottom:${cfg.borderThickness}px solid #888;padding-bottom:2pt">` +
-      `<span style="${roleCss(roles["title"])}">${esc(title)}</span>` +
-      `<span style="${roleCss(roles["author"])}">${esc(author)}</span>` +
+      `<span style="${roleCss(roles["title"])};white-space:nowrap">${esc(title)}</span>` +
+      `<span style="${roleCss(roles["author"])};white-space:nowrap;margin-left:1em">${esc(author)}</span>` +
     `</div>`,
   );
   const hasColumnBreak = sections.some((s) => s.lines.some((l) => l.kind === "directive" && l.text === "--"));

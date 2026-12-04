@@ -368,7 +368,7 @@ describe("api v1", () => {
 
     res = await api(`/api/v1/bibles/${id}/passage?ref=${encodeURIComponent("John 3:16-17")}`, {}, adminToken);
     const p = (await res.json()) as { title: string; slides: { body: string }[] };
-    expect(p.title).toBe("John 3:16-17 (Bible)");
+    expect(p.title).toBe("John 3:16-17 (KJV)");
     expect(p.slides[0]!.body).toContain("16. For God so loved");
 
     // bad ref + guest-blocked admin route

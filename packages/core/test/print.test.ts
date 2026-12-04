@@ -103,7 +103,7 @@ describe("chordSheetHtml (SongML slice model)", () => {
 
   it("draws a continuation hyphen when '_' is adjacent to a boundary", () => {
     // "an___cient": chord over "cient" -> "_" adjacent -> dash in the gap.
-    const { sections } = parseOpenSongLyrics("[V]\n.G      D\nan___cient foe\n");
+    const { sections } = parseOpenSongLyrics("[V]\n.G      D\n an___cient foe\n");
     const s = song();
     const h = chordSheetHtml({ ...s, sections: sections.map((x, i) => ({ ...x, id: `u${i}` as Song["sections"][0]["id"] })) });
     expect(h).toContain("&#8208;");
@@ -325,8 +325,9 @@ describe("setListHtml", () => {
   it("renders OpenSong's 'Order of Service' heading, printed date and kind captions", () => {
     expect(html).toContain("SUNDAY 10AM ORDER OF SERVICE");
     expect(html).toContain("Printed ");
-    expect(html).toContain("VTest Hymn (song)");
-    expect(html).toContain("VJohn 3:16 (scripture)");
+    // OpenSong BuildHeading: the leading type char expands to its caption.
+    expect(html).toContain("Verse Test Hymn (song)");
+    expect(html).toContain("Verse John 3:16 (scripture)");
   });
 });
 

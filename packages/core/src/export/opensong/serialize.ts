@@ -70,13 +70,18 @@ function chordLine(line: { text: string; chords: { offset: number; chord: { disp
 /** Serialize a line stream back to OpenSong lyric text (no section header). */
 function serializeLines(
   lines: readonly import("../../domain/songs/types.js").LyricLine[],
-  /** True for a line whose section recorded a leading blank line — emit ""
-   *  before it (dict-merge reconstruction). */
-  hasLeadingBlank?: (line: import("../../domain/songs/types.js").LyricLine) => boolean,
+  /** Verbatim separator lines to emit before this line (dict-merge
+   *  reconstruction for untagged subsection joins). */
+  sepsBefore?: (line: import("../../domain/songs/types.js").LyricLine) => string[] | undefined,
 ): string[] {
   const out: string[] = [];
   // "inline" break pieces rejoin into one source line (with merged chords).
-  let pending: { text: string; chords: { offset: number; chord: { display: string } }[]; prefix: string } | null = null;
+  let pending: {
+    text: string;
+    chords: { offset: number; chord: { display: string } }[];
+    prefix: string;
+    sourceRows?: string[];
+  } | null = null;
   // SongML FindLyricLineCount: one "." line covers a whole run of digit-
   // prefixed lines — dedupe identical chord rows across the run (R3).
   let lastDigitChord: string | null = null;
@@ -84,30 +89,44 @@ function serializeLines(
   const flush = () => {
     if (!pending) return;
     const cl = chordLine(pending);
+    // Verbatim source rows (tabs/exact spacing) win over a rebuilt row.
+    const clText = pending.sourceRows !== undefined ? pending.sourceRows.join("\n") : cl;
     const isDigit = pending.prefix >= "1" && pending.prefix <= "9";
-    if (cl !== "" && cl !== (isDigit ? lastDigitChord : null)) out.push(cl);
-    lastDigitChord = isDigit && cl !== "" ? cl : null;
+    if (clText !== "" && clText !== (isDigit ? lastDigitChord : null)) {
+      out.push(...(pending.sourceRows ?? [cl]));
+    }
+    lastDigitChord = isDigit && clText !== "" ? clText : null;
     out.push(pending.prefix + pending.text);
     pending = null;
   };
 
   for (const line of lines) {
-    if (hasLeadingBlank?.(line) === true) {
+    // Verbatim separator runs ("" blanks / bare "||" lines) re-emit exactly;
+    // a lone blank defaults to "" and a lone "||" to "||" via breakBefore.
+    const seps = sepsBefore?.(line) ?? line.sourceBreaks;
+    if (seps !== undefined) {
+      flush();
+      out.push(...seps);
+      lastDigitChord = null;
+    } else if (line.breakBefore === "slide") {
       flush();
       out.push("");
       lastDigitChord = null;
-    }
-    if (line.breakBefore === "slide") {
+    } else if (line.breakBefore === "barline") {
       flush();
-      out.push("");
+      out.push("||");
       lastDigitChord = null;
     }
     if (line.kind !== "lyric") {
       flush();
       if (line.kind === "chord") {
         // Orphan "." row — no lyric line beneath it (before comments,
-        // directives, headers, EOF). Emits standalone, exactly as written.
-        out.push(chordLine({ text: "", chords: line.chords }));
+        // directives, headers, EOF). Emits standalone, exactly as written;
+        // a "." line whose chord chars were all whitespace round-trips ".".
+        out.push(
+          ...(line.sourceChordRows ??
+            [line.chords.length > 0 ? chordLine({ text: "", chords: line.chords }) : "."]),
+        );
       } else {
         out.push((line.kind === "comment" ? ";" : "-") + line.text);
       }
@@ -140,6 +159,7 @@ function serializeLines(
       text: line.text,
       chords: line.chords.map((c) => ({ offset: c.offset, chord: c.chord })),
       prefix: line.prefix ?? " ",
+      ...(line.sourceChordRows !== undefined ? { sourceRows: line.sourceChordRows } : {}),
     };
   }
   flush();
@@ -149,10 +169,36 @@ function serializeLines(
 /** Serialize one section back to OpenSong lyric text. */
 function serializeSection(s: SongSection): string {
   // Untagged source content (default "" section and digit "1"-"9"
-  // subsections) has no [header] in OpenSong files (D8).
-  const noHeader = s.untagged === true || (s.label === "" && Object.keys(s.options).length === 0);
-  const out: string[] = noHeader ? [] : [sectionHeader(s)];
-  return out.concat(serializeLines(s.lines)).join("\n");
+  // subsections) has no [header] in OpenSong files (D8). A malformed header
+  // is re-emitted verbatim so the unnamed-section boundary survives.
+  const noHeader =
+    s.rawHeader === undefined &&
+    (s.untagged === true || (s.label === "" && Object.keys(s.options).length === 0));
+  const out: string[] = noHeader ? [] : [s.rawHeader ?? sectionHeader(s)];
+
+  // Dict-merged repeated headers re-emit in place: split the line list at
+  // each re-occurrence's source position and re-print the raw header. Only
+  // possible when every line carries provenance — an edited section falls
+  // back to one merged block.
+  const repeats = (s.repeatedHeaders ?? []).slice().sort((a, b) => a.sourceLine - b.sourceLine);
+  const allSourced =
+    s.lines.every((l) => l.sourceLine !== undefined) &&
+    s.lines.every((l, i) => i === 0 || l.sourceLine! >= s.lines[i - 1]!.sourceLine!);
+  const trail = s.trailingSeparators ?? [];
+  if (repeats.length === 0 || !allSourced) {
+    return out.concat(serializeLines(s.lines), trail).join("\n");
+  }
+  let rest = s.lines;
+  for (const r of repeats) {
+    const cut = rest.findIndex((l) => l.sourceLine! > r.sourceLine);
+    const seg = cut === -1 ? rest : rest.slice(0, cut);
+    rest = cut === -1 ? [] : rest.slice(cut);
+    // Source order per block: lines, the separators that preceded the
+    // repeat header, then the raw header itself.
+    out.push(serializeLines(seg).join("\n"), ...(r.seps ?? []), r.header);
+  }
+  out.push(serializeLines(rest).join("\n"), ...trail);
+  return out.join("\n");
 }
 
 /**
@@ -171,44 +217,127 @@ function serializeUntaggedBlock(sections: readonly SongSection[]): string {
       s.lines.every((l) => l.sourceLine !== undefined) &&
       s.lines.every((l, i) => i === 0 || l.sourceLine! >= s.lines[i - 1]!.sourceLine!),
   );
+  const join = (s: SongSection) =>
+    s.leadingSeparators !== undefined
+      ? "\n" + s.leadingSeparators.join("\n") + "\n"
+      : s.leadingBlank === false
+        ? "\n"
+        : "\n\n";
   if (!allSourced) {
     let out = "";
     sections.forEach((s, i) => {
-      if (i > 0) out += s.leadingBlank === false ? "\n" : "\n\n";
+      if (i > 0) out += join(s);
       out += serializeLines(s.lines).join("\n");
+      out += (s.trailingSeparators ?? []).join("\n");
     });
     return out;
   }
   const all: import("../../domain/songs/types.js").LyricLine[] = [];
-  const blankBefore = new Map<import("../../domain/songs/types.js").LyricLine, boolean>();
+  const sepsBefore = new Map<import("../../domain/songs/types.js").LyricLine, string[]>();
   for (const sec of sections) {
     const sorted = [...sec.lines].sort(
       (a, b) => (a.sourceLine ?? Number.MAX_SAFE_INTEGER) - (b.sourceLine ?? Number.MAX_SAFE_INTEGER),
     );
-    if (sec.leadingBlank === true && sorted[0] !== undefined) blankBefore.set(sorted[0], true);
+    if (sorted[0] !== undefined) {
+      const seps = sec.leadingSeparators ?? (sec.leadingBlank === true ? [""] : []);
+      if (seps.length > 0) sepsBefore.set(sorted[0], seps);
+    }
     for (const line of sorted) all.push(line);
   }
   all.sort(
     (a, b) => (a.sourceLine ?? Number.MAX_SAFE_INTEGER) - (b.sourceLine ?? Number.MAX_SAFE_INTEGER),
   );
-  return serializeLines(all, (l) => blankBefore.get(l) === true).join("\n");
+  const trail = sections[sections.length - 1]?.trailingSeparators ?? [];
+  return serializeLines(all, (l) => sepsBefore.get(l)).concat(trail).join("\n");
+}
+
+/**
+ * Emit tagged sections as source-ordered runs: each section's first header
+ * plus one run per repeated header, sorted by source position. This keeps
+ * dict-merged repeat blocks (e.g. Faith is the Victory's [C]…[V2]…[C])
+ * interleaved exactly where they were written. Only possible when every
+ * line carries ascending provenance — edited sections fall back to
+ * section-order emission.
+ */
+function serializeTaggedRuns(sections: readonly SongSection[], out: string): string | null {
+  const canOrder = sections.every(
+    (s) =>
+      s.lines.every((l) => l.sourceLine !== undefined) &&
+      s.lines.every((l, i) => i === 0 || l.sourceLine! >= s.lines[i - 1]!.sourceLine!),
+  );
+  if (!canOrder) return null;
+  type Run = { pos: number; header: string | null; seps: string[] | undefined; lines: SongSection["lines"] };
+  const runs: Run[] = [];
+  let ordinal = 0;
+  for (const s of sections) {
+    const repeats = (s.repeatedHeaders ?? []).slice().sort((a, b) => a.sourceLine - b.sourceLine);
+    const noHeader =
+      s.rawHeader === undefined &&
+      (s.untagged === true || (s.label === "" && Object.keys(s.options).length === 0));
+    let rest = s.lines;
+    runs.push({
+      pos: (s.sourceLine ?? Number.MAX_SAFE_INTEGER) * 100 + ordinal++,
+      header: noHeader ? null : (s.rawHeader ?? sectionHeader(s)),
+      seps: s.leadingSeparators,
+      lines: [],
+    });
+    for (const r of repeats) {
+      const cut = rest.findIndex((l) => l.sourceLine! > r.sourceLine);
+      const seg = cut === -1 ? rest : rest.slice(0, cut);
+      rest = cut === -1 ? [] : rest.slice(cut);
+      runs[runs.length - 1]!.lines = seg;
+      runs.push({
+        pos: r.sourceLine * 100 + ordinal++,
+        header: r.header,
+        seps: r.seps,
+        lines: [],
+      });
+    }
+    runs[runs.length - 1]!.lines = rest;
+  }
+  runs.sort((a, b) => a.pos - b.pos);
+  for (const run of runs) {
+    if (run.seps !== undefined && run.seps.length > 0) {
+      out += (out === "" ? "" : "\n") + run.seps.join("\n") + "\n";
+    } else if (out !== "") {
+      out += "\n";
+    }
+    const body = serializeLines(run.lines).join("\n");
+    out += run.header !== null ? run.header + (body !== "" ? "\n" + body : "") : body;
+  }
+  return out;
 }
 
 /**
  * Join serialized sections: "\n\n" when a blank source line separated them
  * (leadingBlank), "\n" when the next header followed directly. Sections
  * parsed before leadingBlank existed default to "\n\n" (the old join).
- * The leading untagged run serializes as one source-ordered stream.
+ * The leading untagged run serializes as one source-ordered stream; tagged
+ * sections emit as source-ordered runs when provenance is complete.
  */
 function joinSections(sections: readonly SongSection[]): string {
   let i = 0;
   while (i < sections.length && sections[i]!.untagged === true) i++;
-  const chunks: { text: string; leadingBlank: boolean | undefined }[] = [];
-  if (i > 0) chunks.push({ text: serializeUntaggedBlock(sections.slice(0, i)), leadingBlank: undefined });
-  for (const s of sections.slice(i)) chunks.push({ text: serializeSection(s), leadingBlank: s.leadingBlank });
+  const untagged = i > 0 ? serializeUntaggedBlock(sections.slice(0, i)) : "";
+  const tagged = serializeTaggedRuns(sections.slice(i), untagged);
+  if (tagged !== null) {
+    // Untagged trailing seps are already appended inside the block emit.
+    const trail = i < sections.length ? (sections[sections.length - 1]?.trailingSeparators ?? []) : [];
+    return trail.length > 0 ? tagged + "\n" + trail.join("\n") : tagged;
+  }
+  const chunks: { text: string; seps: string[] | undefined; leadingBlank: boolean | undefined }[] = [];
+  if (i > 0) chunks.push({ text: untagged, seps: undefined, leadingBlank: undefined });
+  for (const s of sections.slice(i)) chunks.push({ text: serializeSection(s), seps: s.leadingSeparators, leadingBlank: s.leadingBlank });
   let out = "";
   chunks.forEach((c, n) => {
-    if (n > 0) out += c.leadingBlank === false ? "\n" : "\n\n";
+    if (n > 0) {
+      out +=
+        c.seps !== undefined
+          ? "\n" + c.seps.join("\n") + "\n"
+          : c.leadingBlank === false
+            ? "\n"
+            : "\n\n";
+    }
     out += c.text;
   });
   return out;

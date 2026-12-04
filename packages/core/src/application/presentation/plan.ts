@@ -90,7 +90,7 @@ function slicesOfSection(
   for (const line of section.lines) {
     if (line.kind !== "lyric") continue;
     if (
-      (line.breakBefore === "bar" ||
+      ((line.breakBefore === "bar" || line.breakBefore === "barline") ||
         (line.breakBefore === "slide" && blankIsSlideChange && line.prefix === null)) &&
       slices[slices.length - 1]!.lines.length > 0
     )

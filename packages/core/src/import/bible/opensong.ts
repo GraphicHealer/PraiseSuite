@@ -29,7 +29,9 @@ export function parseOpenSongBible(xml: string, id: BibleId, fileName?: string):
     // Bible.xojo_code ~line 966 BookNames.Append ...GetAttribute("n")), while
     // invented/Zefania formats use a numeric n or bnumber for the number.
     const nAttr = attrOf(b, "n") ?? "";
-    const nNum = Number.parseInt(nAttr, 10);
+    // "1 Samuel"/"1 John" start with digits — parseInt would read 1 and call
+    // the book Genesis. n is only a number when it's ALL digits.
+    const nNum = /^\d+$/.test(nAttr.trim()) ? Number.parseInt(nAttr, 10) : NaN;
     const namedN = nAttr !== "" && !Number.isFinite(nNum);
     const num = Number.isFinite(nNum)
       ? nNum

@@ -102,7 +102,9 @@ function splitOnBreaks(
     const sep = i > 0 ? parts[i - 1]! : "";
     starts.push(pos);
     pieces.push({
-      text: piece.trimEnd(),
+      // Keep the trailing space when a |/|| separator follows so "a | b"
+      // rejoins verbatim; only the final piece is trimmed.
+      text: i + 1 < parts.length ? piece : piece.trimEnd(),
       chords: [],
       break: sep.length >= 2 ? "bar" : sep.length === 1 ? "inline" : "none",
     });
@@ -149,18 +151,22 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
   // verses apart concatenate into one "C" entry, and Xojo Dictionary keys
   // compare caselessly so "[c]" hits the same entry as "[C]".
   const taggedDict = new Map<string, ParsedSection>();
-  // "slide" = a blank source line (slide boundary only when
-  // blank_is_slide_change); "bar" = a bare "||" line (always a boundary).
-  let pendingBreak: false | "slide" | "bar" = false;
+  // Separator source lines awaiting attachment: "" = blank line ("slide"
+  // boundary, conditional on blank_is_slide_change), "||" = a bare bars
+  // line ("barline", always a boundary). The verbatim list is kept so
+  // export re-emits the run exactly — OpenSong stores <lyrics> verbatim.
+  let pendingSeps: string[] = [];
+  const lastSepIsBar = () => /^\|{2,}$/.test(pendingSeps[pendingSeps.length - 1] ?? "");
   const defaultSection = (key: string): ParsedSection => {
     let s = defaultDict.get(key);
     if (!s) {
       s = { type: "other", label: key, lines: [], options: {}, untagged: true };
       // A blank source line between untagged subsections is the join, not an
       // interior break — capture it on the section instead of the first line.
-      if (defaultOrder.length > 0) {
-        s.leadingBlank = pendingBreak === "slide";
-        if (pendingBreak === "slide") pendingBreak = false;
+      if (defaultOrder.length > 0 && pendingSeps.length > 0) {
+        s.leadingBlank = !lastSepIsBar();
+        s.leadingSeparators = pendingSeps;
+        pendingSeps = [];
       }
       defaultDict.set(key, s);
       defaultOrder.push(key);
@@ -171,8 +177,13 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
 
   let pendingChords: ChordAnnotation[] = [];
   // Armed "." rows not yet consumed by a lyric line — kept per-row so a run
-  // of orphan chord lines flushes back as one line each (round-trip).
-  let pendingChordRows: { src: number; chords: ChordAnnotation[] }[] = [];
+  // of orphan chord lines flushes back as one line each (round-trip), and
+  // the raw source text is preserved (tabs, exact spacing) for verbatim
+  // re-emission on export.
+  let pendingChordRows: { src: number; chords: ChordAnnotation[]; raw: string }[] = [];
+  // Verbatim rows of the chord block currently covering digit/space lines —
+  // every covered line carries them so export dedupes/emits correctly.
+  let coveredRows: string[] | undefined;
   // SongML FindLyricLineCount: one chord line covers every consecutive
   // digit-prefixed line, or one space-prefixed line (+1 when bilingual).
   let chordCover: "armed" | "digits" | "space" | "none" = "none";
@@ -180,10 +191,12 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
 
   const pushLine = (line: LyricLine, defaultKey?: string, srcIdx?: number) => {
     const target = section ?? defaultSection(defaultKey ?? lastDefaultKey);
-    if (pendingBreak !== false && line.breakBefore === "none") {
-      line.breakBefore = pendingBreak;
+    if (pendingSeps.length > 0 && line.breakBefore === "none") {
+      line.breakBefore = lastSepIsBar() ? "barline" : "slide";
+      // Verbatim seps only when a single blank wouldn't reproduce the source.
+      if (pendingSeps.length > 1 || pendingSeps[0] !== "") line.sourceBreaks = [...pendingSeps];
     }
-    pendingBreak = false;
+    pendingSeps = [];
     if (srcIdx !== undefined) line.sourceLine = srcIdx;
     target.lines.push(line);
   };
@@ -201,7 +214,10 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
     if (chordCover === "armed") {
       for (const r of pendingChordRows) {
         pushLine(
-          { text: "", chords: r.chords, breakBefore: "none", prefix: null, kind: "chord", lang: null },
+          {
+            text: "", chords: r.chords, breakBefore: "none", prefix: null,
+            kind: "chord", lang: null, sourceChordRows: [r.raw],
+          },
           undefined,
           r.src,
         );
@@ -209,6 +225,7 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
     }
     pendingChords = [];
     pendingChordRows = [];
+    coveredRows = undefined;
     chordCover = "none";
   };
 
@@ -217,7 +234,7 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
     if (/^\|{2,}$/.test(line)) {
       flushOrphanChords();
       // A line that is only "||" is a bare slide separator — always a break.
-      pendingBreak = "bar";
+      pendingSeps.push(line);
       continue;
     }
     if (line === "" || /^\|$/.test(line)) {
@@ -226,7 +243,7 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
       // "slide" breaks (conditional at presentation time via
       // blank_is_slide_change) so they export back exactly. A lone "|"
       // deflates to an empty display line — same handling.
-      if (pendingBreak === false) pendingBreak = "slide";
+      pendingSeps.push(line);
       continue;
     }
     if (c0 === "[") {
@@ -236,11 +253,14 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
         flushOrphanChords();
         // SongML ParseSectionLine leaves section="" on a failed header, so
         // the block's lines form their own unnamed section — they must not
-        // fold into the previous one.
-        section = { type: "other", label: "", options: {}, lines: [], untagged: true };
-        section.leadingBlank = pendingBreak === "slide";
+        // fold into the previous one. rawHeader keeps the verbatim line
+        // ("[V1") for re-emission, since label "" alone serializes to no
+        // header and the boundary would be lost.
+        section = { type: "other", label: "", options: {}, lines: [], rawHeader: line, sourceLine: srcIdx };
+        section.leadingBlank = pendingSeps.length > 0 && !lastSepIsBar();
+        if (pendingSeps.length > 0) section.leadingSeparators = pendingSeps;
+        pendingSeps = [];
         sections.push(section);
-        pendingBreak = false;
         continue;
       }
       flushOrphanChords();
@@ -249,7 +269,14 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
       if (existing) {
         // Repeated header: lines append to the first section with this
         // label; later options merge in (e.g. a "[C:L]" re-occurrence).
+        // The re-occurrence is recorded so export re-emits the block in
+        // place — OpenSong's file keeps every [C] where it was written.
         section = existing;
+        (existing.repeatedHeaders ??= []).push({
+          sourceLine: srcIdx,
+          header: line,
+          seps: pendingSeps.length > 0 ? [...pendingSeps] : undefined,
+        });
         Object.assign(existing.options, parsed.options);
       } else {
         section = {
@@ -257,13 +284,15 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
           label: parsed.label,
           options: parsed.options,
           lines: [],
+          sourceLine: srcIdx,
         };
         // A blank line between sections is the join, not an interior break.
-        section.leadingBlank = pendingBreak === "slide";
+        section.leadingBlank = pendingSeps.length > 0 && !lastSepIsBar();
+        if (pendingSeps.length > 0) section.leadingSeparators = [...pendingSeps];
         sections.push(section);
         taggedDict.set(key, section);
       }
-      pendingBreak = false;
+      pendingSeps = [];
       continue;
     }
     if (c0 === ".") {
@@ -275,8 +304,19 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
         pendingChordRows = [];
       }
       const row = chordAnnotations(line);
+      if (row.length === 0) {
+        // An empty "." row carries no chords — coverage would swallow it.
+        // Keep it as a standalone row so it re-emits "." verbatim.
+        flushOrphanChords();
+        pushLine(
+          { text: "", chords: [], breakBefore: "none", prefix: null, kind: "chord", lang: null },
+          undefined,
+          srcIdx,
+        );
+        continue;
+      }
       pendingChords = pendingChords.concat(row);
-      pendingChordRows.push({ src: srcIdx, chords: row });
+      pendingChordRows.push({ src: srcIdx, chords: row, raw: line });
       chordCover = "armed";
       continue;
     }
@@ -314,14 +354,21 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
     }
 
     const isDigitPrefix = c0 >= "1" && c0 <= "9";
-    const prefix = isDigitPrefix ? c0 : null;
-    const text = isDigitPrefix || c0 === " " ? line.slice(1) : line;
+    // SongML LyricsToSections consumes ANY other non-space first char as a
+    // subsection marker too — "0 my soul." is marker "0" + text " my soul."
+    // (U7). Markers don't consume an armed chord row: FindLyricLineCount
+    // returns 0 for them, leaving the "." row standalone.
+    if (!isDigitPrefix && c0 !== " ") flushOrphanChords();
+    const prefix = c0 === " " ? null : c0;
+    const text = line.slice(1);
 
     // Chord coverage: does this lyric line inherit the pending chord row?
     let covered = false;
     if (chordCover === "armed") {
       covered = true;
-      pendingChordRows = []; // consumed — can no longer orphan-flush
+      // Consumed — keep the rows' raw source text for verbatim re-emit.
+      coveredRows = pendingChordRows.map((r) => r.raw);
+      pendingChordRows = [];
       if (isDigitPrefix) {
         chordCover = "digits";
       } else if (c0 === " ") {
@@ -340,12 +387,16 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
       chordCover = "none";
     }
     const lineChords = covered ? pendingChords : [];
+    const lineChordRows = covered && coveredRows !== undefined && coveredRows.length > 0 ? coveredRows : undefined;
     if (!covered) pendingChords = [];
     // Once the block is fully consumed, clear for the next '.' line.
-    if (chordCover === "none") pendingChords = [];
+    if (chordCover === "none") {
+      pendingChords = [];
+      coveredRows = undefined;
+    }
 
     const pieces = splitOnBreaks(text, lineChords);
-    pieces.forEach((piece) => {
+    pieces.forEach((piece, pieceIdx) => {
       pushLine(
         {
           text: piece.text,
@@ -356,6 +407,11 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
           prefix,
           kind: "lyric",
           lang: null,
+          // The covering rows attach to the first piece — they sit above
+          // this source line verbatim on export.
+          ...(pieceIdx === 0 && lineChordRows !== undefined
+            ? { sourceChordRows: lineChordRows }
+            : {}),
         },
         prefix ?? "",
         srcIdx,
@@ -379,6 +435,13 @@ export function parseOpenSongLyrics(lyrics: string): LyricsParseResult {
   }
 
   flushOrphanChords();
+  // Trailing blanks / bare "||" lines at EOF — attached to the last section
+  // so export re-emits them verbatim (OpenSong stores <lyrics> verbatim).
+  if (pendingSeps.length > 0) {
+    const last = sections[sections.length - 1];
+    if (last !== undefined) last.trailingSeparators = [...pendingSeps];
+    pendingSeps = [];
+  }
   // Pre-tag content is legal OpenSong (untagged songs, comment preambles) —
   // only flag it when actual lyric lines float in front of tagged sections,
   // which usually means a missing [tag].

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { uuidv7 } from "@praisesuite/core";
 import type { Service, ServiceItem, ServiceItemId, SlideStyle, SlideStyleOverride, SongId, SongSummary } from "@praisesuite/core";
 import {
   mdiArrowDown, mdiArrowUp, mdiBookOpenPageVariant, mdiCardTextOutline, mdiContentCopy,
@@ -253,7 +254,7 @@ function SongsMode({
 
 function makeItem(patch: Partial<ServiceItem>): ServiceItem {
   return {
-    id: crypto.randomUUID() as ServiceItemId,
+    id: uuidv7() as ServiceItemId,
     kind: "song",
     songId: null,
     arrangementId: null,
@@ -283,9 +284,9 @@ function resolvedItemStyle(global: SlideStyle, ov: SlideStyleOverride | undefine
 
 function makeService(name: string, items: ServiceItem[]): Service {
   return {
-    id: crypto.randomUUID() as Service["id"],
+    id: uuidv7() as Service["id"],
     revision: {
-      id: crypto.randomUUID() as Service["revision"]["id"],
+      id: uuidv7() as Service["revision"]["id"],
       parentId: null,
       origin: "web",
       createdAt: new Date().toISOString(),
@@ -418,7 +419,7 @@ function SetsMode({
     if (!current) return;
     const name = await dlg.prompt("Save set as:", `${current.name} copy`);
     if (!name) return;
-    const copy = { ...current, id: crypto.randomUUID() as Service["id"], name };
+    const copy = { ...current, id: uuidv7() as Service["id"], name };
     await api.saveService(copy);
     open(copy);
     void reload();
@@ -437,7 +438,7 @@ function SetsMode({
   const copyItem = () => { if (item) setClipboard({ ...item }); };
   const pasteItem = () => {
     if (!current || !clipboard) return;
-    const insert = { ...clipboard, id: crypto.randomUUID() as ServiceItemId };
+    const insert = { ...clipboard, id: uuidv7() as ServiceItemId };
     const items = [...current.items];
     items.splice((sel ?? items.length - 1) + 1, 0, insert);
     patchItems(items);

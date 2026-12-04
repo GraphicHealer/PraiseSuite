@@ -6,6 +6,8 @@ import { API_VERSION } from "@praisesuite/api-contracts";
 import type {
   LocalTransport,
   Repositories,
+  Revision,
+  RevisionId,
   Service,
   SessionId,
   Song,
@@ -66,6 +68,20 @@ const ServiceSchema = z
     items: z.array(z.object({ id: z.string(), kind: z.string() }).loose()).optional(),
   })
   .loose();
+
+/**
+ * Mint a child revision on every save — the revision chain (not timestamps)
+ * decides sync conflicts, so an edit that keeps its parent's id leaves no
+ * chain to follow.
+ */
+function bumpRevision<T extends { revision: Revision }>(entity: T, ids: AppDeps["ids"]): void {
+  entity.revision = {
+    id: ids.next() as RevisionId,
+    parentId: entity.revision.id,
+    origin: entity.revision.origin || "local",
+    createdAt: new Date().toISOString(),
+  };
+}
 
 export interface AppDeps {
   storage: SqliteStorage;
@@ -222,6 +238,7 @@ export function buildRoutes(deps: AppDeps): Route[] {
       const song = SongSchema.parse(await ctx.body()) as unknown as Song;
       song.id = ctx.params["id"]! as SongId;
       const before = await deps.repos.songs.get(song.id);
+      bumpRevision(song, deps.ids);
       await deps.repos.songs.save(song);
       logSongActivity(deps.storage, song, before && before.folder !== song.folder ? ACTIVITY.moved : ACTIVITY.modified);
       return song;
@@ -257,6 +274,7 @@ export function buildRoutes(deps: AppDeps): Route[] {
           const song = await deps.repos.songs.get(s.id);
           if (song) {
             song.folder = null;
+            bumpRevision(song, deps.ids);
             await deps.repos.songs.save(song);
           }
         }
@@ -275,6 +293,7 @@ export function buildRoutes(deps: AppDeps): Route[] {
     r("PUT", "/api/v1/services/:id", "admin", "Create/update a service", async (ctx) => {
       const service = ServiceSchema.parse(await ctx.body()) as unknown as Service;
       service.id = ctx.params["id"]! as Service["id"];
+      bumpRevision(service, deps.ids);
       await deps.repos.services.save(service);
       return service;
     }),

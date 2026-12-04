@@ -69,6 +69,20 @@ describe("OpenSong Bible import", () => {
     expect(b.books.map((x) => [x.number, x.name])).toEqual([[1, "Genesis"], [43, "John"]]);
     expect(passage(b, { book: 43, chapter: 3, startVerse: 16, endVerse: 16 })).toEqual(["For God so loved the world"]);
   });
+  it("numbered book names (1 Samuel, 1 John) are names, not digits", () => {
+    // parseInt("1 Samuel") === 1 — n must only count as numeric when ALL digits.
+    const xml = `<bible>
+      <b bnumber="9" n="1 Samuel"><c n="1"><v n="1">samuel text</v></c></b>
+      <b bnumber="62" n="1 John"><c n="1"><v n="9">john text</v></c></b>
+      <b n="1 Corinthians"><c n="13"><v n="4">cor text</v></c></b>
+    </bible>`;
+    const b = parseOpenSongBible(xml, "x" as BibleId);
+    expect(b.books.map((x) => [x.number, x.name])).toEqual([
+      [9, "1 Samuel"], [62, "1 John"], [46, "1 Corinthians"],
+    ]);
+    expect(passage(b, { book: 62, chapter: 1, startVerse: 9, endVerse: 9 })).toEqual(["john text"]);
+    expect(passage(b, { book: 46, chapter: 13, startVerse: 4, endVerse: 4 })).toEqual(["cor text"]);
+  });
   it("OpenSong format without bnumber: number falls back to name/position", () => {
     const xml = `<bible><b n="Genesis"><c n="1"><v n="1">x</v></c></b><b n="Revelation"><c n="22"><v n="21">y</v></c></b></bible>`;
     const b = parseOpenSongBible(xml, "x" as BibleId);
@@ -107,7 +121,8 @@ describe("scripture slides", () => {
   it("groups verses with numbers and copyright", () => {
     const withCopy = { ...bible, copyright: "Public Domain" };
     const g = scriptureSlideGroup(withCopy, [{ book: 43, chapter: 3, startVerse: 16, endVerse: 18 }], { maxVersesPerSlide: 2 });
-    expect(g.title).toBe("John 3:16-18 (Bible)");
+    // OpenSong captions with the bible's name (file name), not an abbreviation.
+    expect(g.title).toBe("John 3:16-18 (King James Version)");
     expect(g.slides.length).toBe(2);
     expect(g.slides[0]!.body).toContain("16. For God so loved");
     expect(g.slides[1]!.body).toContain("Public Domain");

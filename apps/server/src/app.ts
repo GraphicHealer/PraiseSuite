@@ -2,11 +2,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, extname, join, normalize, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
 import {
   createRegistry,
   registerSongCommands,
   LocalTransport,
+  uuidv7,
   type Clock,
   type IdGenerator,
 } from "@praisesuite/core";
@@ -29,7 +29,7 @@ const MIME: Record<string, string> = {
 };
 
 const clock: Clock = { now: () => new Date() };
-const ids: IdGenerator = { next: () => randomUUID() };
+const ids: IdGenerator = { next: () => uuidv7() };
 
 export interface PraiseSuiteApp {
   server: Server;

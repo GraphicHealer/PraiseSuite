@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { uuidv7 } from "@praisesuite/core";
 import type { PresentationSession, Service, ServiceItem } from "@praisesuite/core";
 import { mdiBellOffOutline, mdiCast, mdiMonitorEye, mdiRemoteDesktop } from "@mdi/js";
 import { AddItemDialog, type AddItemTab } from "../components/AddItemDialog.js";
@@ -106,7 +107,7 @@ export function PresentPage({
 
   const startFor = useCallback(
     async (svc: Service, itemId?: string | null) => {
-      const id = crypto.randomUUID();
+      const id = uuidv7();
       // OpenSong style/@initial_mode — N/B/W/H/L/F → session mode on start.
       const initialMode = await api.style()
         .then((s) => ({ N: "normal", B: "blank", W: "white", H: "hidden", L: "logo", F: "freeze" } as const)[s.initialMode?.[0]?.toUpperCase() as "N" | "B" | "W" | "H" | "L" | "F"] ?? "normal")

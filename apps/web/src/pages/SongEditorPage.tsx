@@ -10,6 +10,7 @@ import {
   joinThemes,
   OPENSONG_THEMES,
   transposeSourceText,
+  uuidv7,
   type SlideStyle,
   type Song,
   type SongArrangement,
@@ -133,7 +134,7 @@ export function SongEditorPage({ id, onBack, onPresent, onCopied }: {
     const sections = parsed.map((s) => {
       let sid = byLabel.get(s.label);
       if (sid && used.has(sid)) sid = undefined;
-      if (!sid) sid = crypto.randomUUID() as SongSectionId;
+      if (!sid) sid = uuidv7() as SongSectionId;
       used.add(sid);
       return { ...s, id: sid };
     });
@@ -172,7 +173,7 @@ export function SongEditorPage({ id, onBack, onPresent, onCopied }: {
           }
         }
         return hit
-          ? { id: crypto.randomUUID() as ArrangementSectionId, sectionId: hit.sectionId, repeats, prefix }
+          ? { id: uuidv7() as ArrangementSectionId, sectionId: hit.sectionId, repeats, prefix }
           : null;
       })
       .filter((as): as is NonNullable<typeof as> => as !== null);
@@ -180,7 +181,7 @@ export function SongEditorPage({ id, onBack, onPresent, onCopied }: {
     const arr: SongArrangement = existing
       ? { ...existing, sequence, capo: Number.isFinite(capoNum) ? capoNum : null }
       : {
-          id: crypto.randomUUID() as SongArrangement["id"],
+          id: uuidv7() as SongArrangement["id"],
           name: "Default",
           key: null, tempo: null, timeSignature: null,
           capo: Number.isFinite(capoNum) ? capoNum : null,
@@ -224,10 +225,10 @@ export function SongEditorPage({ id, onBack, onPresent, onCopied }: {
     if (!song) return;
     const clone = {
       ...song,
-      id: crypto.randomUUID() as Song["id"],
+      id: uuidv7() as Song["id"],
       title: `${song.title} (copy)`,
       revision: {
-        id: crypto.randomUUID() as Song["revision"]["id"],
+        id: uuidv7() as Song["revision"]["id"],
         parentId: null,
         origin: "web",
         createdAt: new Date().toISOString(),
@@ -264,7 +265,7 @@ export function SongEditorPage({ id, onBack, onPresent, onCopied }: {
     const arr: SongArrangement = a0
       ? { ...a0, ...patch }
       : {
-          id: crypto.randomUUID() as SongArrangement["id"],
+          id: uuidv7() as SongArrangement["id"],
           name: "Default",
           key: null, tempo: null, timeSignature: null,
           capo: null, notes: null, sequence: [],

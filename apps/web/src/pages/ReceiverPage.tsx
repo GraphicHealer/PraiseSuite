@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { uuidv7 } from "@praisesuite/core";
 import type { PresentationSession } from "@praisesuite/core";
 import { SlideCanvas } from "../components/SlideCanvas.js";
 import { api, type PresentMode } from "../api.js";
@@ -82,7 +83,7 @@ export function ReceiverPage(): ReactNode {
       const initialMode = await api.style()
         .then((s) => ({ N: "normal", B: "blank", W: "white", H: "hidden", L: "logo", F: "freeze" } as const)[s.initialMode?.[0]?.toUpperCase() as "N" | "B" | "W" | "H" | "L" | "F"] ?? "normal")
         .catch(() => "normal" as PresentMode);
-      const id = crypto.randomUUID() as PresentationSession["id"];
+      const id = uuidv7() as PresentationSession["id"];
       const session: PresentationSession = {
         id,
         serviceId: svc.id,

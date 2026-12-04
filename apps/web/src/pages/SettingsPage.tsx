@@ -336,8 +336,7 @@ export function SettingsPage({
         <ul className="mb-2 divide-y divide-zinc-200 dark:divide-zinc-800">
           {bibles.map((b) => (
             <li key={b.id} className="flex items-center gap-3 py-1.5 text-sm">
-              <span className="font-medium">{b.abbreviation}</span>
-              <span className="text-zinc-500">{b.name}</span>
+              <span className="font-medium">{b.name}</span>
               <span className="text-xs text-zinc-400">{b.books} books</span>
               <button
                 className="ml-auto text-xs text-red-600 hover:underline"

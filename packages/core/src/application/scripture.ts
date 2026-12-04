@@ -44,6 +44,8 @@ export function scriptureSlideGroup(
   if (bible.copyright) {
     slides[slides.length - 1]!.body += `\n— ${bible.copyright}`;
   }
-  const title = `${titles.join("; ")} (${bible.abbreviation})`;
+  // OpenSong captions the slide with the bible's name (file name for shipped
+  // bibles: "John 3:16 (ESV)"), not an abbreviation field.
+  const title = `${titles.join("; ")} (${bible.name})`;
   return { title, slides };
 }

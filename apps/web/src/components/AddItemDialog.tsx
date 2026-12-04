@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import type { ServiceItem, ServiceItemId, SongSummary } from "@praisesuite/core";
-import { serializeOpenSongLyrics } from "@praisesuite/core";
+import { serializeOpenSongLyrics, uuidv7 } from "@praisesuite/core";
 import { mdiBookOpenPageVariant, mdiCardTextOutline, mdiImageOutline, mdiMusicNote, mdiPaletteOutline, mdiPlaylistPlus } from "@mdi/js";
 import { api } from "../api.js";
 import { Icon } from "./Icon.js";
@@ -21,7 +21,7 @@ const TABS: [AddItemTab, string, string][] = [
 
 function makeItem(patch: Partial<ServiceItem>): ServiceItem {
   return {
-    id: crypto.randomUUID() as ServiceItemId,
+    id: uuidv7() as ServiceItemId,
     kind: "custom-slides",
     songId: null,
     arrangementId: null,
@@ -161,9 +161,9 @@ export function AddItemDialog({
       if (book && verses.length > 0) {
         const slides = scriptureSlides();
         if (slides.length === 0) return;
-        const abbr = bibles.find((b) => b.id === bibleId)?.abbreviation ?? null;
+        const ver = bibles.find((b) => b.id === bibleId)?.name ?? null;
         await onAdd([
-          makeItem({ kind: "scripture", title: scrTitle, subtitle: abbr, slides }),
+          makeItem({ kind: "scripture", title: scrTitle, subtitle: ver, slides }),
         ]);
       } else {
         if (!bibleId || !bibleRef.trim()) return;
@@ -349,7 +349,7 @@ export function AddItemDialog({
                   className={input}
                 >
                   {bibles.map((b) => (
-                    <option key={b.id} value={b.id}>{b.abbreviation} — {b.name}</option>
+                    <option key={b.id} value={b.id}>{b.name}</option>
                   ))}
                 </select>
               </label>
