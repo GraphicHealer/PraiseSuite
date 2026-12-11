@@ -17,7 +17,7 @@ export interface ExtractedPdf {
 export type ExtractProgress = (msg: string) => void;
 
 /** Pixels-per-PDF-unit scale used for OCR renders and compare thumbnails. */
-const RENDER_SCALE = 2;
+const RENDER_SCALE = 4;
 
 /** Extracted spans below this count mean the page is (probably) a scan. */
 const TEXT_LAYER_MIN_SPANS = 5;
