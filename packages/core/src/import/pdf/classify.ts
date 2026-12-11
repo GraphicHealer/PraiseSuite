@@ -14,6 +14,10 @@ export interface PdfTextSpan {
   height: number;
   /** Rendered font size when known (text layer); else approximated by height. */
   size?: number | undefined;
+  /** OCR engines already segment words into visual lines — when every span
+   *  carries a key, group by it instead of re-clustering on y (wavy scan
+   *  baselines otherwise split one printed line into several). */
+  lineKey?: string | undefined;
 }
 
 export interface PdfPageText {
@@ -92,17 +96,20 @@ function chordTok(raw: string): { kind: TokKind; text: string } {
   if (t === "") return { kind: "other", text: t };
   if (BAR_TOKEN.test(t)) return { kind: "bar", text: t };
   const norm = (s: string): string => {
-    if (s === "¢") s = "C";
+    if (s === "¢" || s === "©") s = "C";
     if (/^([CF])\1$/i.test(s)) s = s[0]!.toUpperCase();
     return s.replace(/\(([^)]*)\)/g, (_m, inner: string) => `(${inner.replace(/0/g, "o")})`);
   };
-  for (const cand of [t, t.replace(/^[|I]+/, "")]) {
+  for (const cand of [t, t.replace(/^[|I[{]+/, "")]) {
     const n = norm(cand);
     if (n !== "" && isChordLike(n)) return { kind: "chord", text: n };
   }
   // A paren piece that isn't a chord ("(To", "Pre-Chorus)") is a
-  // directional note — chords like "F2(no3)" matched above first.
-  if (t.startsWith("(") || t.endsWith(")")) return { kind: "note", text: t };
+  // directional note — chords like "F2(no3)" matched above first. "(10"/
+  // "(t0" are OCR's "(To" misreads.
+  if (t.startsWith("(") || t.endsWith(")")) {
+    return { kind: "note", text: t.replace(/^\((?:[1Ii]0|t0)/, "(To") };
+  }
   return { kind: "other", text: t };
 }
 
@@ -157,11 +164,23 @@ function linesOf(page: PdfPageText): DocLine[] {
   const medH = heights[Math.floor(heights.length / 2)] ?? 10;
   const tol = Math.max(1.5, medH * 0.5);
 
-  const lines: { y: number; spans: PdfTextSpan[] }[] = [];
-  for (const s of spans) {
-    const last = lines[lines.length - 1];
-    if (last !== undefined && Math.abs(s.y - last.y) <= tol) last.spans.push(s);
-    else lines.push({ y: s.y, spans: [s] });
+  let lines: { y: number; spans: PdfTextSpan[] }[];
+  if (spans.every((s) => s.lineKey !== undefined && s.lineKey !== "")) {
+    const byKey = new Map<string, PdfTextSpan[]>();
+    for (const s of spans) {
+      const arr = byKey.get(s.lineKey!);
+      if (arr !== undefined) arr.push(s);
+      else byKey.set(s.lineKey!, [s]);
+    }
+    lines = [...byKey.values()].map((ls) => ({ y: Math.min(...ls.map((s) => s.y)), spans: ls }));
+    lines.sort((a, b) => a.y - b.y);
+  } else {
+    lines = [];
+    for (const s of spans) {
+      const last = lines[lines.length - 1];
+      if (last !== undefined && Math.abs(s.y - last.y) <= tol) last.spans.push(s);
+      else lines.push({ y: s.y, spans: [s] });
+    }
   }
 
   return lines.map(({ y, spans: ls }) => {
@@ -176,7 +195,11 @@ function linesOf(page: PdfPageText): DocLine[] {
         if (/^\s+$/.test(p)) {
           off += p.length;
         } else {
-          tokens.push({ text: p, x: s.x + charW * off, w: charW * p.length });
+          // A lone "0" is never meaningful on OCR — not a Nashville number
+          // (1-7), just a misread speck. Keep the offset accounting.
+          if (!(page.ocr === true && /^0+$/.test(p))) {
+            tokens.push({ text: p, x: s.x + charW * off, w: charW * p.length });
+          }
           off += p.length;
         }
       }
@@ -200,6 +223,14 @@ function linesOf(page: PdfPageText): DocLine[] {
         merged.push({ ...t, text: clean });
       }
       glue = endsDash;
+    }
+    // OCR misreads bar glyphs constantly ("[", "!", "{" …) — on a row that
+    // already has a real "|", ambiguous punctuation is another bar. "¢"/"©"
+    // stay out: those are C-chord reads, handled by chordTok's normalization.
+    if (merged.some((t) => BAR_TOKEN.test(t.text))) {
+      for (const t of merged) {
+        t.text = t.text.replace(/^[[\]{}!¡]+/, "|");
+      }
     }
     const x0 = Math.min(...ls.map((s) => s.x));
     const x1 = Math.max(...ls.map((s) => s.x + s.width));
@@ -310,7 +341,9 @@ function readMeta(text: string, meta: Meta): boolean {
     return true;
   }
   if ((m = /\bccli[^0-9]*(\d{4,})/i.exec(t))) {
-    meta.ccli = m[1]!;
+    // "CCLI Song #" is the song's number; "CCLI License #" is the
+    // church's — the song number wins when both appear.
+    if (meta.ccli === null || /\bsong\b/i.test(t)) meta.ccli = m[1]!;
     return true;
   }
   if (/(?:©|\(c\)|copyright)/i.test(t) && t.length < 160) {
@@ -322,7 +355,8 @@ function readMeta(text: string, meta: Meta): boolean {
 
 /** Footer-zone metadata — safe anywhere: the loose author rule would steal lyrics. */
 function readTailMeta(text: string, meta: Meta): boolean {
-  const t = text.trim();
+  // OCR mangles the boilerplate ("CCLlI") — normalize just for matching.
+  const t = text.trim().replace(/\bc[c1l][l1i][i1l]+\b/gi, "CCLI");
   let m: RegExpExecArray | null;
   if ((m = /^(?:copyright\s*)?(?:©|\(c\))\s*(.+)$/i.exec(t))) {
     meta.copyright = m[1]!.trim();
@@ -333,7 +367,7 @@ function readTailMeta(text: string, meta: Meta): boolean {
     return true;
   }
   if ((m = /\bccli[^0-9]*(\d{4,})/i.exec(t))) {
-    meta.ccli = m[1]!;
+    if (meta.ccli === null || /\bsong\b/i.test(t)) meta.ccli = m[1]!;
     return true;
   }
   // Attribution line in the footer ("Words and music by X") — feed the
@@ -358,7 +392,8 @@ function readTailMeta(text: string, meta: Meta): boolean {
     /\bunauthori[sz]ed\b/i.test(t) ||
     /\bduplicat(?:e|ion)\s+(?:of|is\s+not)\b/i.test(t) ||
     /\bno\s+part\s+of\s+this\b/i.test(t) ||
-    /^(?:www\.|https?:\/\/)\S+$/i.test(t)
+    /\bwww\.[a-z0-9]/i.test(t) ||
+    /^https?:\/\/\S+$/i.test(t)
   ) {
     return true;
   }
@@ -435,15 +470,20 @@ function segment(lines: DocLine[], fileTitle: string): Draft[] {
 function isChordRow(l: DocLine): boolean {
   let chords = 0;
   let decisive = 0;
+  let bars = 0;
   for (const t of l.tokens) {
     const k = chordTok(t.text).kind;
     if (k === "chord") {
       chords++;
       decisive++;
+    } else if (k === "bar") {
+      bars++;
     } else if (k === "other") {
       decisive++;
     }
   }
+  // A row of only bars ("| | |") is a playable row — keep it as one.
+  if (decisive === 0) return l.tokens.length > 0 && bars === l.tokens.length;
   return chords >= 1 && chords >= decisive * 0.6;
 }
 
@@ -579,6 +619,7 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
   const pushChordLine = (chord: DocLine) => {
     const chords: ChordAnnotation[] = [];
     const notes: string[] = [];
+    let hasBar = false;
     for (const t of chord.tokens) {
       const tok = chordTok(t.text);
       if (tok.kind === "chord") {
@@ -588,8 +629,22 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
         });
       } else if (tok.kind === "note") {
         notes.push(tok.text);
+      } else if (tok.kind === "bar") {
+        hasBar = true;
       }
     }
+    // A row carrying bars ("| C | | F2 | Am |") is an instrumental bar
+    // row — emit it verbatim: anchoring would silently drop the "|"s.
+    const sourceChordRows = hasBar
+      ? [
+          chord.tokens.reduce((row, t) => {
+            const off = Math.round((t.x - chord.x0) / lyricCharW);
+            while (row.length < 2 + off) row += " ";
+            // "¢"/"©" are OCR'd C-chords — emit them normalized.
+            return row + (t.text === "¢" || t.text === "©" ? "C" : t.text);
+          }, "."),
+        ]
+      : undefined;
     section.lines.push({
       text: notes.join(" "),
       chords,
@@ -599,22 +654,45 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       // a chord-kind line's text is dropped on serialize.
       kind: notes.length > 0 ? "lyric" : "chord",
       lang: null,
+      ...(sourceChordRows !== undefined ? { sourceChordRows } : {}),
     });
   };
 
-  for (const l0 of body) {
-    let l = l0;
+  for (let bi = 0; bi < body.length; bi++) {
+    let l = body[bi]!;
     // A running header/footer repeats the song title with a page number
-    // ("Your Words - 2") — drop it before it joins a lyric line.
-    const titleRun = /^(.*?)\s+-\s*\d{1,2}\s*$/.exec(l.text);
+    // ("Your Words - 2") — drop it before it joins a lyric line. OCR often
+    // drops the dash, so a bare trailing number counts too.
+    const titleRun = /^(.*?)\s*(?:[-–—]\s*)?\d{1,2}\s*$/.exec(l.text);
     const isTitleRun =
       titleRun !== null &&
+      titleRun[1]!.trim() !== "" &&
       (titleRun[1]!.trim().toLowerCase() === d.title.toLowerCase() ||
         titleRun[1]!.trim().toLowerCase() === fileTitle.toLowerCase());
     // Capture before dropping — readTailMeta pulls metadata out of lines
-    // FOOTER_RE would otherwise swallow whole.
-    if (isTitleRun || readTailMeta(l.text, meta) || FOOTER_RE.test(l.text)) continue;
-    const label = sectionLabel(l.text);
+    // FOOTER_RE would otherwise swallow whole. Stray punctuation-only
+    // lines ("-", ".") are OCR glyph noise, not lyric.
+    if (
+      isTitleRun ||
+      readTailMeta(l.text, meta) ||
+      FOOTER_RE.test(l.text) ||
+      /^[\s\-–—_.·,*'"`~^°]+$/u.test(l.text)
+    )
+      continue;
+    // A lone chord token ("c", "B", "G/B") is a floating chord above the
+    // next lyric line — not a compact section marker. SectionLabel would
+    // claim "C" as Chorus and orphan the lyric beneath it. The lookahead
+    // keeps the compact-label bias when a real section follows.
+    const solo = l.tokens.length === 1 ? l.tokens[0]! : null;
+    const next = body[bi + 1];
+    const nextIsLyric =
+      next !== undefined && !isChordRow(next) && sectionLabel(next.text) === null;
+    const label =
+      solo !== null &&
+      isChordLike(solo.text) &&
+      (/[a-z]/.test(solo.text) || nextIsLyric)
+        ? null
+        : sectionLabel(l.text);
     if (label !== null) {
       explicitSections = true;
       // A pending chord row ends at the boundary — it belongs to the
@@ -667,7 +745,10 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       // the pending row carries bar lines, which marks it as a standalone
       // instrumental row ("| F2 | Am | G(4) |") to keep on its own line.
       if (pendingChord !== null) {
-        if (pendingChord.tokens.some((t) => chordTok(t.text).kind === "bar")) {
+        if (
+          pendingChord.tokens.some((t) => chordTok(t.text).kind === "bar") ||
+          l.tokens.some((t) => chordTok(t.text).kind === "bar")
+        ) {
           pushChordLine(pendingChord);
           pendingChord = { ...l, tokens: [...l.tokens] };
         } else {

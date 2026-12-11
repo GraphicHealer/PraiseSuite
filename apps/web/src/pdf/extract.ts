@@ -71,21 +71,34 @@ interface OcrResult {
 
 /** OCR emits specks as junk words — drop low-confidence reads and
  *  punctuation-only tokens that aren't meaningful on a chart. */
-function ocrWords(res: OcrResult): OcrWord[] {
-  const all =
-    res.data.words !== undefined && res.data.words.length > 0
-      ? res.data.words
-      : (res.data.blocks ?? []).flatMap((b) =>
-          (b.paragraphs ?? []).flatMap((p) => (p.lines ?? []).flatMap((l) => l.words ?? [])),
-        );
-  return all.filter((w) => {
-    if (w.text.trim() === "") return false;
-    if ((w.confidence ?? 100) < 25) return false;
-    // "|" and "(…)" are meaningful (bars, directionals); stray dots and
-    // dashes usually are not.
-    if (/^[.,'"`*·…°:;!?-]+$/.test(w.text.trim())) return false;
-    return true;
-  });
+function keepWord(w: OcrWord): boolean {
+  if (w.text.trim() === "") return false;
+  if ((w.confidence ?? 100) < 25) return false;
+  // "|" and "(…)" are meaningful (bars, directionals); stray dots and
+  // dashes usually are not.
+  if (/^[.,'"`*·…°:;!?-]+$/.test(w.text.trim())) return false;
+  return true;
+}
+
+/** Flatten the OCR result to words, preserving the engine's own line
+ *  segmentation as a key — wavy scan baselines defeat y-clustering. */
+function ocrWords(res: OcrResult): { word: OcrWord; lineKey: string }[] {
+  const out: { word: OcrWord; lineKey: string }[] = [];
+  (res.data.blocks ?? []).forEach((b, bi) =>
+    (b.paragraphs ?? []).forEach((p, pi) =>
+      (p.lines ?? []).forEach((l, li) =>
+        (l.words ?? []).forEach((w) => {
+          if (keepWord(w)) out.push({ word: w, lineKey: `${bi}.${pi}.${li}` });
+        }),
+      ),
+    ),
+  );
+  if (out.length === 0) {
+    for (const w of res.data.words ?? []) {
+      if (keepWord(w)) out.push({ word: w, lineKey: "" });
+    }
+  }
+  return out;
 }
 
 /**
@@ -153,8 +166,8 @@ function rotateCanvas(src: HTMLCanvasElement, deg: number): HTMLCanvasElement {
 /**
  * Document-scanner PDFs carry the scanner's own OCR as an invisible text
  * layer (TextRenderingMode 3 — searchable-image PDF). That text is often
- * poor; our Tesseract pass usually beats it, so these pages are treated
- * as scans and re-OCR'd, with the embedded layer kept as fallback.
+ * poor, so these pages are re-OCR'd and the embedded layer is ignored
+ * entirely — it is never visible to the reader anyway.
  */
 async function hasInvisibleTextLayer(page: pdfjsLib.PDFPageProxy): Promise<boolean> {
   const ops = await page.getOperatorList();
@@ -187,7 +200,15 @@ async function ocrWorker(): Promise<import("tesseract.js").Worker> {
  * to an image for the compare view.
  */
 export async function extractPdf(data: ArrayBuffer, onProgress?: ExtractProgress): Promise<ExtractedPdf> {
-  const doc = await pdfjsLib.getDocument({ data }).promise;
+  const doc = await pdfjsLib.getDocument({
+    data,
+    // Asset dirs copied from pdfjs-dist into public/pdfjs/ — wasm is needed
+    // to decode JBIG2/JPEG2000 images (document scans), fonts for Type3/Std14.
+    wasmUrl: "/pdfjs/wasm/",
+    standardFontDataUrl: "/pdfjs/standard_fonts/",
+    cMapUrl: "/pdfjs/cmaps/",
+    cMapPacked: true,
+  }).promise;
   const pages: PdfPageText[] = [];
   const pageImages: string[] = [];
   const warnings: string[] = [];
@@ -202,6 +223,7 @@ export async function extractPdf(data: ArrayBuffer, onProgress?: ExtractProgress
       (s) => s.x >= -1 && s.x <= viewport.width + 2,
     );
     let spans = embedded;
+    let ocrUsed = false;
 
     const rendered = await renderPage(page);
     pageImages.push(rendered.dataUrl);
@@ -215,22 +237,33 @@ export async function extractPdf(data: ArrayBuffer, onProgress?: ExtractProgress
         const ocrInput = skew !== 0 ? rotateCanvas(rendered.canvas, skew) : rendered.canvas;
         if (skew !== 0) onProgress?.(`page ${p}/${doc.numPages}: OCR (deskewed ${skew}°)`);
         const worker = await ocrWorker();
-        const res = (await worker.recognize(ocrInput)) as OcrResult;
-        const ocrSpans = ocrWords(res).map((w) => ({
+        // Output formats must be requested explicitly — default is text only,
+        // which leaves words/blocks undefined.
+        const res = (await worker.recognize(ocrInput, undefined, { text: true, blocks: true })) as OcrResult;
+        const ocrSpans = ocrWords(res).map(({ word: w, lineKey }) => ({
           text: w.text,
           x: w.bbox.x0 / RENDER_SCALE,
           y: w.bbox.y0 / RENDER_SCALE,
           width: (w.bbox.x1 - w.bbox.x0) / RENDER_SCALE,
           height: (w.bbox.y1 - w.bbox.y0) / RENDER_SCALE,
+          lineKey,
         }));
-        // Our OCR wins only when it actually found text — the scanner's
-        // layer beats empty output.
-        if (ocrSpans.length > 0) spans = ocrSpans;
+        if (scannerOcr) {
+          // The embedded layer is invisible scanner OCR — junk we must not
+          // surface. OCR output is the only source, empty or not.
+          spans = ocrSpans;
+          ocrUsed = true;
+          if (ocrSpans.length === 0) warnings.push(`page ${p}: OCR found no text`);
+        } else if (ocrSpans.length > 0) {
+          spans = ocrSpans;
+          ocrUsed = true;
+        }
       } catch (e) {
         warnings.push(`page ${p}: OCR failed — ${(e as Error).message}`);
+        if (scannerOcr) spans = [];
       }
     }
-    pages.push({ page: p, width: viewport.width, height, spans });
+    pages.push({ page: p, width: viewport.width, height, spans, ...(ocrUsed ? { ocr: true } : {}) });
   }
   return { pages, pageImages, usedOcr, warnings };
 }

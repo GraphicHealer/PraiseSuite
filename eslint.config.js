@@ -6,7 +6,7 @@ export default tseslint.config(
   js.configs.recommended,
   ...tseslint.configs.recommended,
   {
-    ignores: ["**/dist/**", "**/build/**", "**/coverage/**", "**/node_modules/**", "**/public/vendor/**", "**/public/ocr/**", "**/staging/**", "**/release/**"],
+    ignores: ["**/dist/**", "**/build/**", "**/coverage/**", "**/node_modules/**", "**/public/vendor/**", "**/public/ocr/**", "**/public/pdfjs/**", "**/staging/**", "**/release/**"],
   },
   {
     // Plain-JS files (Electron main, configs) run in Node — TS files get
