@@ -377,8 +377,9 @@ function isChordRow(l: DocLine): boolean {
  * A section label sharing the line with the first chord row or the
  * first lyric ("Verse 1   G  C  D", "Chorus  Amazing grace"). Probe
  * the first few tokens; a hit is split off so the rest is processed
- * as its own line. Chord-shaped candidates ("C", "G7") are skipped —
- * they start real chord rows, not labels.
+ * as its own line. Chord-shaped candidates ("C", "G7") are skipped
+ * only when the rest is chords too — "C G D" is a chord row, but
+ * "C Praise God" is a compact label merged into the lyric line.
  */
 function leadingLabel(
   l: DocLine,
@@ -388,19 +389,19 @@ function leadingLabel(
   for (let k = Math.min(3, l.tokens.length - 1); k >= 1; k--) {
     const headText = l.tokens.slice(0, k).map((t) => t.text).join(" ");
     const label = sectionLabel(headText);
-    if (label === null || isChordLike(headText)) continue;
+    if (label === null) continue;
     const restTokens = l.tokens.slice(k);
-    return {
-      label,
-      headText,
-      rest: {
-        ...l,
-        tokens: restTokens,
-        text: restTokens.map((t) => t.text).join(" "),
-        x0: restTokens[0]!.x,
-        x1: Math.max(...restTokens.map((t) => t.x + t.w)),
-      },
+    const rest: DocLine = {
+      ...l,
+      tokens: restTokens,
+      text: restTokens.map((t) => t.text).join(" "),
+      x0: restTokens[0]!.x,
+      x1: Math.max(...restTokens.map((t) => t.x + t.w)),
     };
+    // A chord-shaped head ("C", "G7") is only a label when the rest
+    // isn't chords too — "C G D" stays one chord row.
+    if (isChordLike(headText) && isChordRow(rest)) continue;
+    return { label, headText, rest };
   }
   return null;
 }
@@ -494,11 +495,17 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
     // split it off and process the remainder on its own. A digitless
     // word label only splits before a chord row ("Verse G C") or with
     // a colon ("Chorus:"): a lyric genuinely starting "Tag you're it"
-    // or "Chorus of praise" isn't a section marker.
+    // or "Chorus of praise" isn't a section marker. Compact one-letter
+    // markers (C, B, V, P, T) are never lyric words, so they split in
+    // front of lyric text too — otherwise the marker keeps x0 at the
+    // margin and the whole first line's chord offsets shift right.
     const head = leadingLabel(l);
     if (
       head !== null &&
-      (isChordRow(head.rest) || /\d/.test(head.label) || head.headText.endsWith(":"))
+      (isChordRow(head.rest) ||
+        /\d/.test(head.label) ||
+        head.headText.endsWith(":") ||
+        (/^[vtpcb]\d*$/i.test(head.headText) && !isChordRow(head.rest)))
     ) {
       explicitSections = true;
       sections.push({
@@ -509,7 +516,8 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
         options: {},
       });
       section = sections[sections.length - 1]!;
-      pendingChord = null;
+      // Do NOT clear pendingChord — a chord row above a merged
+      // label+lyric line belongs to that lyric, not the old section.
       l = head.rest;
     }
     if (isChordRow(l)) {

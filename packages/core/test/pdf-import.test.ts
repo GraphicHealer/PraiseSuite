@@ -74,6 +74,28 @@ describe("classifyPdfPages — section labels", () => {
     expect(l2!.prefix).toBe("2");
   });
 
+  it("splits a compact label merged into the lyric line and keeps its chords", () => {
+    const [d] = classifyPdfPages([{
+      page: 1, width: 612, height: 792,
+      spans: [
+        span("MY SONG", M, 40, 16),
+        span("John Doe", M, 62),
+        span("Verse 1", M, 100),
+        span("A lyric line that goes on", M + 14, 132),
+        // Chord row above, "C" label merged into the lyric line itself.
+        ...chordRow([["G", 76], ["C", 124]], 218),
+        span("C", M, 232), span("Praise God from whom blessings flow", M + 14, 232),
+      ],
+    }], "song.pdf");
+    expect(d!.song.sections.map((s) => s.label)).toEqual(["V1", "C"]);
+    const chorus = d!.song.sections[1]!;
+    const first = chorus.lines[0]!;
+    // The label must not sit in the text — and the pending chord row
+    // must still anchor to this lyric, measured from the lyric's x0.
+    expect(first.text).toBe("Praise God from whom blessings flow");
+    expect(first.chords.map((c) => `${c.chord.display}@${c.offset}`)).toEqual(["G@0", "C@7"]);
+  });
+
   it("keeps a chord row starting with a chord letter", () => {
     const [d] = classifyPdfPages([{
       page: 1, width: 612, height: 792,
