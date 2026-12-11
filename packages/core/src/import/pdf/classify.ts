@@ -294,37 +294,68 @@ function deshout(s: string): string {
 interface Draft {
   title: string;
   titleSize: number;
+  /** The detected title line, kept so a false-positive boundary can be folded back. */
+  titleLine: DocLine | null;
   lines: DocLine[];
   pages: Set<number>;
 }
 
 /**
- * Split document lines into song drafts: a line rendered clearly bigger than
- * the body size starts a new song (title block); a page that opens with body
- * text continues the song before it; a repeated big-font title is a running
- * header of the SAME song and is skipped.
+ * Split document lines into song drafts. Song boundaries are page-top title
+ * blocks: the first content line of a page only has to be slightly bigger
+ * than body text, while a mid-page break needs a clearly bigger line. A page
+ * opening with body text continues the previous song; a big line repeating
+ * the current title is a running header and is skipped. A "title" that is
+ * followed by no body lines before the next title was a false positive —
+ * it's folded back into the preceding song.
  */
-function segment(lines: DocLine[], fileTitle: string): Draft[] {
+function segment(lines: DocLine[], fileTitle: string, pageHeights: Map<number, number>): Draft[] {
   const med = bodySize(lines);
-  const titleMin = med * 1.28;
   const drafts: Draft[] = [];
+  const seenTop = new Set<number>();
   for (const l of lines) {
     if (FOOTER_RE.test(l.text)) continue;
+    const pageH = pageHeights.get(l.page) ?? 792;
+    const atTop = !seenTop.has(l.page) && l.y < pageH * 0.3;
+    seenTop.add(l.page);
+    const sizeMin = atTop ? med * 1.12 : med * 1.5;
     const isTitle =
-      l.size >= titleMin && l.text !== "" && sectionLabel(l.text) === null && l.tokens.length <= 12;
-    if (isTitle && (drafts.length === 0 || drafts[drafts.length - 1]!.title.toLowerCase() !== l.text.toLowerCase())) {
-      drafts.push({ title: l.text.trim(), titleSize: l.size, lines: [], pages: new Set() });
+      l.size >= sizeMin &&
+      l.text !== "" &&
+      sectionLabel(l.text) === null &&
+      !isChordRow(l) &&
+      l.tokens.length <= 12;
+    const cur = drafts[drafts.length - 1];
+    if (isTitle && (cur === undefined || cur.title.toLowerCase() !== l.text.toLowerCase())) {
+      drafts.push({ title: l.text.trim(), titleSize: l.size, titleLine: l, lines: [], pages: new Set() });
       continue;
     }
     if (isTitle) continue; // repeated title = running header → skip
     if (drafts.length === 0) {
-      drafts.push({ title: fileTitle, titleSize: 0, lines: [], pages: new Set() });
+      drafts.push({ title: fileTitle, titleSize: 0, titleLine: null, lines: [], pages: new Set() });
     }
     const d = drafts[drafts.length - 1]!;
     d.lines.push(l);
     d.pages.add(l.page);
   }
-  return drafts;
+  // Fold empty drafts (misdetected titles) back into the flow.
+  const out: Draft[] = [];
+  for (const d of drafts) {
+    if (d.lines.length > 0 || d.titleLine === null) {
+      out.push(d);
+      continue;
+    }
+    const prev = out[out.length - 1];
+    if (prev !== undefined) {
+      prev.lines.push(d.titleLine);
+      prev.pages.add(d.titleLine.page);
+    } else {
+      // No previous song — keep the title line as content of the NEXT draft.
+      const next = drafts[drafts.indexOf(d) + 1];
+      if (next !== undefined) next.lines.unshift(d.titleLine);
+    }
+  }
+  return out.length > 0 ? out : [{ title: fileTitle, titleSize: 0, titleLine: null, lines, pages: new Set(lines.map((l) => l.page)) }];
 }
 
 /** Chord row: ≥60% chord-shaped tokens (and at least one). */
@@ -521,6 +552,6 @@ export function classifyPdfPages(pages: readonly PdfPageText[], fileName: string
       all.push(...lines.filter((l) => l.x0 < gutter), ...lines.filter((l) => l.x0 >= gutter));
     }
   }
-  const drafts = segment(all, fileTitle);
+  const drafts = segment(all, fileTitle, new Map(pages.map((p) => [p.page, p.height])));
   return drafts.map((d) => buildSong(d, fileTitle));
 }
