@@ -89,3 +89,28 @@ describe("classifyPdfPages — section labels", () => {
     expect(first.chords.map((c) => c.chord.display)).toEqual(["C", "G", "D"]);
   });
 });
+
+describe("classifyPdfPages — footer block", () => {
+  it("consumes copyright boilerplate instead of appending lyrics", () => {
+    const [d] = classifyPdfPages([{
+      page: 1, width: 612, height: 792,
+      spans: [
+        span("AMAZING GRACE", M, 40, 16),
+        span("John Newton", M, 62),
+        span("Verse 1", M, 100),
+        span("Amazing grace how sweet the sound", M + 14, 132),
+        // A typical printed-sheet footer block.
+        span("Words and Music by John Newton", M, 720, 8),
+        span("© 1982 Jubilate Hymns Limited", M, 734, 8),
+        span("All rights reserved. Used by permission.", M, 748, 8),
+        span("CCLI Song # 1037882", M, 762, 8),
+        span("For use solely with the SongSelect Terms of Use.", M, 776, 8),
+      ],
+    }], "song.pdf");
+    const sec = d!.song.sections[0]!;
+    expect(sec.lines.map((l) => l.text)).toEqual(["Amazing grace how sweet the sound"]);
+    expect(d!.song.authors).toEqual(["John Newton"]);
+    expect(d!.song.copyright).toBe("1982 Jubilate Hymns Limited");
+    expect(d!.song.ccliNumber).toBe("1037882");
+  });
+});

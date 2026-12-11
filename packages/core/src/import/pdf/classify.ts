@@ -103,8 +103,10 @@ function sectionLabel(text: string): string | null {
   return null;
 }
 
+// "ccli license/#" boilerplate only when nothing follows — a numbered line
+// ("CCLI Song # 1037882") must reach readMeta/readTailMeta for capture.
 const FOOTER_RE =
-  /^\s*(page\s+\d+(\s+of\s+\d+)?|\d+\s+of\s+\d+|ccli\s+(song\s+)?(license|#|no\.?)|printed\s+|\d+\s*$)/i;
+  /^\s*(page\s+\d+(\s+of\s+\d+)?|\d+\s+of\s+\d+|ccli\s+(song\s+)?(license|#|no\.?)\s*$|printed\s+|\d+\s*$)/i;
 
 /** Cluster spans into visual lines (y-tolerant grouping). */
 function linesOf(page: PdfPageText): DocLine[] {
@@ -289,6 +291,32 @@ function readTailMeta(text: string, meta: Meta): boolean {
     meta.ccli = m[1]!;
     return true;
   }
+  // Attribution line in the footer ("Words and music by X") — feed the
+  // author list instead of dropping it.
+  if (
+    (m = /^(?:words(?:\s+and\s+music)?|music|arr(?:anged|angement)?|written)\s+by\s*:?\s*(.+)$/i.exec(t))
+  ) {
+    meta.authors.push(
+      ...m[1]!.split(/\s*(?:,|;|\band\b|&|\|)\s*/).map((a) => a.trim()).filter((a) => a !== ""),
+    );
+    return true;
+  }
+  // Boilerplate footers that carry no metadata — dropped so they can't
+  // append to the last section as phantom lyric lines.
+  if (
+    /\ball rights? reserved\b/i.test(t) ||
+    /\bused\s+by\s+(?:permission|license)\b/i.test(t) ||
+    /\bsongselect\b/i.test(t) ||
+    /\bterms of use\b/i.test(t) ||
+    /\badmin(?:istered|istration)?[.\s]+by\b/i.test(t) ||
+    /\bpermission\s+to\s+(?:print|duplicate|copy|reproduce)\b/i.test(t) ||
+    /\bunauthori[sz]ed\b/i.test(t) ||
+    /\bduplicat(?:e|ion)\s+(?:of|is\s+not)\b/i.test(t) ||
+    /\bno\s+part\s+of\s+this\b/i.test(t) ||
+    /^(?:www\.|https?:\/\/)\S+$/i.test(t)
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -400,8 +428,9 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
   let bodyStart = 0;
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i]!;
-    if (FOOTER_RE.test(l.text)) continue;
+    // Capture before dropping — numbered CCLI lines feed readMeta.
     if (readMeta(l.text, meta)) continue;
+    if (FOOTER_RE.test(l.text)) continue;
     // A short non-chord non-section line under the title reads as author.
     if (
       i === bodyStart &&
@@ -444,7 +473,9 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
 
   for (const l0 of body) {
     let l = l0;
-    if (FOOTER_RE.test(l.text) || readTailMeta(l.text, meta)) continue;
+    // Capture before dropping — readTailMeta pulls metadata out of lines
+    // FOOTER_RE would otherwise swallow whole.
+    if (readTailMeta(l.text, meta) || FOOTER_RE.test(l.text)) continue;
     const label = sectionLabel(l.text);
     if (label !== null) {
       explicitSections = true;
@@ -515,6 +546,9 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
   const realSections = explicitSections ? sections : [section];
 
   const title = deshout(d.title !== "" ? d.title : fileTitle);
+  // Header + footer attribution often name the same author twice.
+  meta.authors = [...new Set(meta.authors)];
+
   if (meta.authors.length === 0) warnings.push("no author detected");
   if (realSections.every((s) => s.lines.length === 0)) warnings.push("no lyric lines detected");
 
