@@ -83,6 +83,12 @@ const SECTION_WORDS: [RegExp, string][] = [
   [/^(outro|ending|interlude|vamp)\s*(\d+)?/i, "O"],
 ];
 
+// Compact one-letter markers used by many charts: V, V1, C, B, P2, T.
+// Letter+digit only for non-chord initials — "C2" reads as a C-add-2
+// chord. A bare "C"/"B" biases to the section label: a lone single-chord
+// row is far rarer than a chorus/bridge marker.
+const COMPACT_LABEL = /^([vtp]\d*|[cb])$/i;
+
 function sectionLabel(text: string): string | null {
   const t = text.replace(/[()[\]]/g, "").trim();
   for (const [re, label] of SECTION_WORDS) {
@@ -92,6 +98,8 @@ function sectionLabel(text: string): string | null {
       return label + num;
     }
   }
+  const cm = COMPACT_LABEL.exec(t);
+  if (cm !== null) return t.toUpperCase();
   return null;
 }
 
@@ -337,6 +345,38 @@ function isChordRow(l: DocLine): boolean {
   return c / l.tokens.length >= 0.6;
 }
 
+/**
+ * A section label sharing the line with the first chord row or the
+ * first lyric ("Verse 1   G  C  D", "Chorus  Amazing grace"). Probe
+ * the first few tokens; a hit is split off so the rest is processed
+ * as its own line. Chord-shaped candidates ("C", "G7") are skipped —
+ * they start real chord rows, not labels.
+ */
+function leadingLabel(
+  l: DocLine,
+): { label: string; headText: string; rest: DocLine } | null {
+  // Longest head wins — "Verse 1" over "Verse" so the number doesn't
+  // leak into the chord row ("1 @ 4").
+  for (let k = Math.min(3, l.tokens.length - 1); k >= 1; k--) {
+    const headText = l.tokens.slice(0, k).map((t) => t.text).join(" ");
+    const label = sectionLabel(headText);
+    if (label === null || isChordLike(headText)) continue;
+    const restTokens = l.tokens.slice(k);
+    return {
+      label,
+      headText,
+      rest: {
+        ...l,
+        tokens: restTokens,
+        text: restTokens.map((t) => t.text).join(" "),
+        x0: restTokens[0]!.x,
+        x1: Math.max(...restTokens.map((t) => t.x + t.w)),
+      },
+    };
+  }
+  return null;
+}
+
 /** Anchor a chord row onto the lyric line that follows it. */
 function anchorChords(chord: DocLine, lyric: DocLine): ChordAnnotation[] {
   const charW = Math.max(0.5, (lyric.x1 - lyric.x0) / Math.max(lyric.text.length, 1));
@@ -402,10 +442,11 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
     });
   };
 
-  for (const l of body) {
+  for (const l0 of body) {
+    let l = l0;
     if (FOOTER_RE.test(l.text) || readTailMeta(l.text, meta)) continue;
     const label = sectionLabel(l.text);
-    if (label !== null && !isChordRow(l)) {
+    if (label !== null) {
       explicitSections = true;
       sections.push({
         id: uuidv7() as SongSection["id"],
@@ -418,6 +459,28 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       pendingChord = null;
       continue;
     }
+    // The label may share the line with the first chord row or lyric —
+    // split it off and process the remainder on its own. A digitless
+    // word label only splits before a chord row ("Verse G C") or with
+    // a colon ("Chorus:"): a lyric genuinely starting "Tag you're it"
+    // or "Chorus of praise" isn't a section marker.
+    const head = leadingLabel(l);
+    if (
+      head !== null &&
+      (isChordRow(head.rest) || /\d/.test(head.label) || head.headText.endsWith(":"))
+    ) {
+      explicitSections = true;
+      sections.push({
+        id: uuidv7() as SongSection["id"],
+        type: sectionTypeOf(head.label),
+        label: head.label,
+        lines: [],
+        options: {},
+      });
+      section = sections[sections.length - 1]!;
+      pendingChord = null;
+      l = head.rest;
+    }
     if (isChordRow(l)) {
       // Stack consecutive chord rows into one annotation row set.
       if (pendingChord !== null) {
@@ -427,11 +490,20 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       }
       continue;
     }
+    // A leading verse number ("1.", "2") is the subsection prefix, not
+    // lyric text — and its margin offset would skew chord anchoring.
+    let prefix: string | null = null;
+    const t0 = l.tokens[0];
+    if (t0 !== undefined && l.tokens.length > 1 && /^\d{1,2}\.?$/.test(t0.text)) {
+      prefix = t0.text.replace(/\.$/, "");
+      const rest = l.tokens.slice(1);
+      l = { ...l, tokens: rest, text: rest.map((t) => t.text).join(" "), x0: rest[0]!.x };
+    }
     const lyric: LyricLine = {
       text: l.text,
       chords: pendingChord !== null ? anchorChords(pendingChord, l) : [],
       breakBefore: "none",
-      prefix: null,
+      prefix,
       kind: "lyric",
       lang: null,
     };
