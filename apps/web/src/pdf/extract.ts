@@ -76,6 +76,68 @@ function ocrWords(res: OcrResult): OcrWord[] {
   return out;
 }
 
+/**
+ * Estimate page skew by projection-profile scoring: binarize a downscaled
+ * copy, then for each candidate angle sum dark pixels along slanted rows —
+ * the angle whose row profile has the sharpest peaks is the text's skew.
+ * Returns 0 when no clear angle wins.
+ */
+function estimateSkew(canvas: HTMLCanvasElement): number {
+  const scale = Math.min(1, 700 / canvas.width);
+  const w = Math.max(1, Math.round(canvas.width * scale));
+  const h = Math.max(1, Math.round(canvas.height * scale));
+  const tmp = document.createElement("canvas");
+  tmp.width = w;
+  tmp.height = h;
+  const tc = tmp.getContext("2d", { willReadFrequently: true });
+  if (tc === null) return 0;
+  tc.drawImage(canvas, 0, 0, w, h);
+  const img = tc.getImageData(0, 0, w, h).data;
+  const dark = new Uint8Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    const o = i * 4;
+    dark[i] = img[o]! * 3 + img[o + 1]! * 6 + img[o + 2]! < 1400 ? 1 : 0;
+  }
+  // Skip the outer margins — photocopy edge shadows distort the profile.
+  const x0 = Math.floor(w * 0.1);
+  const x1 = Math.ceil(w * 0.9);
+  let bestAngle = 0;
+  let bestScore = -1;
+  for (let deg = -6; deg <= 6; deg += 0.25) {
+    const tan = Math.tan((deg * Math.PI) / 180);
+    const profile = new Float64Array(h);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = x0; x < x1; x++) {
+        if (dark[row + x] === 1) {
+          const ry = Math.round(y - x * tan);
+          if (ry >= 0 && ry < h) profile[ry]!++;
+        }
+      }
+    }
+    let score = 0;
+    for (let i = 0; i < h; i++) score += profile[i]! * profile[i]!;
+    if (score > bestScore) {
+      bestScore = score;
+      bestAngle = deg;
+    }
+  }
+  return Math.abs(bestAngle) < 0.3 ? 0 : bestAngle;
+}
+
+function rotateCanvas(src: HTMLCanvasElement, deg: number): HTMLCanvasElement {
+  const out = document.createElement("canvas");
+  out.width = src.width;
+  out.height = src.height;
+  const c = out.getContext("2d")!;
+  c.fillStyle = "#ffffff";
+  c.fillRect(0, 0, out.width, out.height);
+  c.translate(out.width / 2, out.height / 2);
+  c.rotate((-deg * Math.PI) / 180);
+  c.drawImage(src, -src.width / 2, -src.height / 2);
+  return out;
+}
+
 let ocrWorkerPromise: Promise<import("tesseract.js").Worker> | null = null;
 async function ocrWorker(): Promise<import("tesseract.js").Worker> {
   ocrWorkerPromise ??= createWorker("eng", undefined, {
@@ -116,8 +178,11 @@ export async function extractPdf(data: ArrayBuffer, onProgress?: ExtractProgress
       usedOcr = true;
       onProgress?.(`page ${p}/${doc.numPages}: OCR (scanned)`);
       try {
+        const skew = estimateSkew(rendered.canvas);
+        const ocrInput = skew !== 0 ? rotateCanvas(rendered.canvas, skew) : rendered.canvas;
+        if (skew !== 0) onProgress?.(`page ${p}/${doc.numPages}: OCR (deskewed ${skew}°)`);
         const worker = await ocrWorker();
-        const res = (await worker.recognize(rendered.canvas)) as OcrResult;
+        const res = (await worker.recognize(ocrInput)) as OcrResult;
         spans = ocrWords(res).map((w) => ({
           text: w.text,
           x: w.bbox.x0 / RENDER_SCALE,
