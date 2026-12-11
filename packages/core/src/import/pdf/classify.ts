@@ -301,61 +301,33 @@ interface Draft {
 }
 
 /**
- * Split document lines into song drafts. Song boundaries are page-top title
- * blocks: the first content line of a page only has to be slightly bigger
- * than body text, while a mid-page break needs a clearly bigger line. A page
- * opening with body text continues the previous song; a big line repeating
- * the current title is a running header and is skipped. A "title" that is
- * followed by no body lines before the next title was a false positive —
- * it's folded back into the preceding song.
+ * One PDF is one song; every page continues it. The first title-like line
+ * (rendered bigger than body text) names the song, and a page-top line
+ * repeating that title is a running header — it's skipped, not split.
  */
-function segment(lines: DocLine[], fileTitle: string, pageHeights: Map<number, number>): Draft[] {
+function segment(lines: DocLine[], fileTitle: string): Draft[] {
   const med = bodySize(lines);
-  const drafts: Draft[] = [];
-  const seenTop = new Set<number>();
+  const d: Draft = { title: "", titleSize: 0, titleLine: null, lines: [], pages: new Set() };
   for (const l of lines) {
     if (FOOTER_RE.test(l.text)) continue;
-    const pageH = pageHeights.get(l.page) ?? 792;
-    const atTop = !seenTop.has(l.page) && l.y < pageH * 0.3;
-    seenTop.add(l.page);
-    const sizeMin = atTop ? med * 1.12 : med * 1.5;
     const isTitle =
-      l.size >= sizeMin &&
+      l.size >= med * 1.12 &&
       l.text !== "" &&
       sectionLabel(l.text) === null &&
       !isChordRow(l) &&
       l.tokens.length <= 12;
-    const cur = drafts[drafts.length - 1];
-    if (isTitle && (cur === undefined || cur.title.toLowerCase() !== l.text.toLowerCase())) {
-      drafts.push({ title: l.text.trim(), titleSize: l.size, titleLine: l, lines: [], pages: new Set() });
+    if (d.title === "" && isTitle) {
+      d.title = l.text.trim();
+      d.titleSize = l.size;
+      d.titleLine = l;
       continue;
     }
-    if (isTitle) continue; // repeated title = running header → skip
-    if (drafts.length === 0) {
-      drafts.push({ title: fileTitle, titleSize: 0, titleLine: null, lines: [], pages: new Set() });
-    }
-    const d = drafts[drafts.length - 1]!;
+    if (d.title !== "" && l.text.toLowerCase() === d.title.toLowerCase()) continue; // running header
     d.lines.push(l);
     d.pages.add(l.page);
   }
-  // Fold empty drafts (misdetected titles) back into the flow.
-  const out: Draft[] = [];
-  for (const d of drafts) {
-    if (d.lines.length > 0 || d.titleLine === null) {
-      out.push(d);
-      continue;
-    }
-    const prev = out[out.length - 1];
-    if (prev !== undefined) {
-      prev.lines.push(d.titleLine);
-      prev.pages.add(d.titleLine.page);
-    } else {
-      // No previous song — keep the title line as content of the NEXT draft.
-      const next = drafts[drafts.indexOf(d) + 1];
-      if (next !== undefined) next.lines.unshift(d.titleLine);
-    }
-  }
-  return out.length > 0 ? out : [{ title: fileTitle, titleSize: 0, titleLine: null, lines, pages: new Set(lines.map((l) => l.page)) }];
+  if (d.title === "") d.title = fileTitle;
+  return [d];
 }
 
 /** Chord row: ≥60% chord-shaped tokens (and at least one). */
@@ -534,9 +506,9 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
 }
 
 /**
- * Interpret a PDF's extracted text (embedded text layer or OCR spans) as one
- * or more songs: multi-song documents split at title blocks, and a page that
- * opens with body content continues the previous song.
+ * Interpret a PDF's extracted text (embedded text layer or OCR spans) as a
+ * song. One PDF is one song; additional pages continue it — running headers
+ * repeating the title are stripped, footers become metadata.
  */
 export function classifyPdfPages(pages: readonly PdfPageText[], fileName: string): PdfSongDraft[] {
   const fileTitle = fileName.replace(/\.pdf$/i, "").replace(/[\\/]/g, " ").trim() || "Untitled";
@@ -552,6 +524,6 @@ export function classifyPdfPages(pages: readonly PdfPageText[], fileName: string
       all.push(...lines.filter((l) => l.x0 < gutter), ...lines.filter((l) => l.x0 >= gutter));
     }
   }
-  const drafts = segment(all, fileTitle, new Map(pages.map((p) => [p.page, p.height])));
+  const drafts = segment(all, fileTitle);
   return drafts.map((d) => buildSong(d, fileTitle));
 }
