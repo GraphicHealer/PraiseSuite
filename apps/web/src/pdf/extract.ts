@@ -138,6 +138,25 @@ function rotateCanvas(src: HTMLCanvasElement, deg: number): HTMLCanvasElement {
   return out;
 }
 
+/**
+ * Document-scanner PDFs carry the scanner's own OCR as an invisible text
+ * layer (TextRenderingMode 3 — searchable-image PDF). That text is often
+ * poor; our Tesseract pass usually beats it, so these pages are treated
+ * as scans and re-OCR'd, with the embedded layer kept as fallback.
+ */
+async function hasInvisibleTextLayer(page: pdfjsLib.PDFPageProxy): Promise<boolean> {
+  const ops = await page.getOperatorList();
+  let invisible = 0;
+  let visible = 0;
+  for (let i = 0; i < ops.fnArray.length; i++) {
+    if (ops.fnArray[i] === pdfjsLib.OPS.setTextRenderingMode) {
+      if (ops.argsArray[i][0] === 3) invisible++;
+      else visible++;
+    }
+  }
+  return invisible > 0 && invisible >= visible;
+}
+
 let ocrWorkerPromise: Promise<import("tesseract.js").Worker> | null = null;
 async function ocrWorker(): Promise<import("tesseract.js").Worker> {
   ocrWorkerPromise ??= createWorker("eng", undefined, {
@@ -167,29 +186,34 @@ export async function extractPdf(data: ArrayBuffer, onProgress?: ExtractProgress
     const page = await doc.getPage(p);
     const viewport = page.getViewport({ scale: 1 });
     const height = viewport.height;
-    let spans = (await textLayerSpans(page, height)).filter(
+    const embedded = (await textLayerSpans(page, height)).filter(
       (s) => s.x >= -1 && s.x <= viewport.width + 2,
     );
+    let spans = embedded;
 
     const rendered = await renderPage(page);
     pageImages.push(rendered.dataUrl);
 
-    if (spans.length < TEXT_LAYER_MIN_SPANS) {
+    const scannerOcr = embedded.length > 0 && (await hasInvisibleTextLayer(page));
+    if (spans.length < TEXT_LAYER_MIN_SPANS || scannerOcr) {
       usedOcr = true;
-      onProgress?.(`page ${p}/${doc.numPages}: OCR (scanned)`);
+      onProgress?.(`page ${p}/${doc.numPages}: OCR (${scannerOcr ? "re-reading scan" : "scanned"})`);
       try {
         const skew = estimateSkew(rendered.canvas);
         const ocrInput = skew !== 0 ? rotateCanvas(rendered.canvas, skew) : rendered.canvas;
         if (skew !== 0) onProgress?.(`page ${p}/${doc.numPages}: OCR (deskewed ${skew}°)`);
         const worker = await ocrWorker();
         const res = (await worker.recognize(ocrInput)) as OcrResult;
-        spans = ocrWords(res).map((w) => ({
+        const ocrSpans = ocrWords(res).map((w) => ({
           text: w.text,
           x: w.bbox.x0 / RENDER_SCALE,
           y: w.bbox.y0 / RENDER_SCALE,
           width: (w.bbox.x1 - w.bbox.x0) / RENDER_SCALE,
           height: (w.bbox.y1 - w.bbox.y0) / RENDER_SCALE,
         }));
+        // Our OCR wins only when it actually found text — the scanner's
+        // layer beats empty output.
+        if (ocrSpans.length > 0) spans = ocrSpans;
       } catch (e) {
         warnings.push(`page ${p}: OCR failed — ${(e as Error).message}`);
       }
