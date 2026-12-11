@@ -59,6 +59,7 @@ async function renderPage(
 interface OcrWord {
   text: string;
   bbox: { x0: number; y0: number; x1: number; y1: number };
+  confidence?: number | undefined;
 }
 
 interface OcrResult {
@@ -68,12 +69,23 @@ interface OcrResult {
   };
 }
 
+/** OCR emits specks as junk words — drop low-confidence reads and
+ *  punctuation-only tokens that aren't meaningful on a chart. */
 function ocrWords(res: OcrResult): OcrWord[] {
-  if (res.data.words !== undefined && res.data.words.length > 0) return res.data.words;
-  const out: OcrWord[] = [];
-  for (const b of res.data.blocks ?? [])
-    for (const p of b.paragraphs ?? []) for (const l of p.lines ?? []) out.push(...(l.words ?? []));
-  return out;
+  const all =
+    res.data.words !== undefined && res.data.words.length > 0
+      ? res.data.words
+      : (res.data.blocks ?? []).flatMap((b) =>
+          (b.paragraphs ?? []).flatMap((p) => (p.lines ?? []).flatMap((l) => l.words ?? [])),
+        );
+  return all.filter((w) => {
+    if (w.text.trim() === "") return false;
+    if ((w.confidence ?? 100) < 25) return false;
+    // "|" and "(…)" are meaningful (bars, directionals); stray dots and
+    // dashes usually are not.
+    if (/^[.,'"`*·…°:;!?-]+$/.test(w.text.trim())) return false;
+    return true;
+  });
 }
 
 /**

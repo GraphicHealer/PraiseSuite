@@ -480,21 +480,44 @@ function leadingLabel(
   return null;
 }
 
+/**
+ * Map an x-coordinate to a char offset in a lyric line using each TOKEN's
+ * own glyph width — lyric text is proportional, so a whole-line average
+ * char width drifts chords off their words toward the end of the line.
+ */
+function offsetInLine(lyric: DocLine, cx: number): number {
+  const first = lyric.tokens[0];
+  if (first === undefined) return 0;
+  if (cx < first.x) {
+    const charW = Math.max(0.3, first.w / Math.max(first.text.length, 1));
+    return Math.max(0, Math.round((cx - first.x) / charW));
+  }
+  let acc = 0;
+  for (let i = 0; i < lyric.tokens.length; i++) {
+    const tok = lyric.tokens[i]!;
+    const next = lyric.tokens[i + 1];
+    if (next === undefined || cx < next.x) {
+      const charW = Math.max(0.3, tok.w / Math.max(tok.text.length, 1));
+      return Math.min(acc + Math.round((cx - tok.x) / charW), lyric.text.length);
+    }
+    acc += tok.text.length + 1;
+  }
+  return lyric.text.length;
+}
+
 /** Anchor a chord row onto the lyric line that follows it. Bar tokens
  *  are skipped; "(…)" directional tokens come back as `note`. */
 function anchorChords(
   chord: DocLine,
   lyric: DocLine,
 ): { chords: ChordAnnotation[]; note: string } {
-  const charW = Math.max(0.5, (lyric.x1 - lyric.x0) / Math.max(lyric.text.length, 1));
   const chords: ChordAnnotation[] = [];
   const notes: string[] = [];
   for (const t of chord.tokens) {
     const tok = chordTok(t.text);
     if (tok.kind === "chord") {
-      const offset = Math.round((t.x - lyric.x0) / charW);
       chords.push({
-        offset: Math.max(0, Math.min(offset, lyric.text.length)),
+        offset: Math.max(0, offsetInLine(lyric, t.x)),
         chord: parseChord(tok.text),
       });
     } else if (tok.kind === "note") {
@@ -700,11 +723,9 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
     const anchored =
       pendingChord !== null ? anchorChords(pendingChord, l) : { chords: [], note: "" };
     if (inline.length > 0) {
-      const charW = Math.max(0.5, (l.x1 - l.x0) / Math.max(l.text.length, 1));
       for (const t of inline) {
-        const offset = Math.round((t.x - l.x0) / charW);
         anchored.chords.push({
-          offset: Math.max(0, Math.min(offset, l.text.length)),
+          offset: Math.max(0, offsetInLine(l, t.x)),
           chord: parseChord(chordTok(t.text).text),
         });
       }
