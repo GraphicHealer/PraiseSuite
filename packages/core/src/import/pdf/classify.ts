@@ -60,10 +60,14 @@ interface DocLine {
 
 const CHORD_TOKEN =
   /^[A-G](?:#{1,2}|b{1,2}|x)?(?:maj|min|m|sus|add|dim|aug|alt|no|o|°|ø)?[\d()#b+/,.*-]*$/i;
+// Extensions spelled out inside parens: "F2(no3)", "C(add9)", "G(sus4)".
+// Letters inside the parens fail CHORD_TOKEN's tail but are still chords.
+const CHORD_PAREN = /^[A-G](?:#{1,2}|b{1,2}|x)?[\d#b+,.]*\([0-9a-z#b+,. -]*\)$/i;
 
 /** A token that reads as a chord (G, Em7, D/F#, Cadd9, A7sus4, F#m7b5, Bb…). */
 function isChordLike(t: string): boolean {
   if (t.length > 14) return false;
+  if (CHORD_PAREN.test(t)) return true;
   const slash = t.split("/");
   if (!CHORD_TOKEN.test(slash[0]!)) return false;
   // Reject words that accidentally fit (e.g. "Ab" is a chord, "Amen" is not —
@@ -72,15 +76,48 @@ function isChordLike(t: string): boolean {
   return true;
 }
 
+// Bar lines and parenthesized directionals ("(To Pre-Chorus)") coexist with
+// chords on a chord row — they don't vote on the row's classification.
+const BAR_TOKEN = /^[|¦‖:]+$/;
+type TokKind = "chord" | "bar" | "note" | "other";
+
+/**
+ * Classify a row token, normalizing the font quirks this sheet family
+ * produces: "¢"→"C", "ICsus"→"Csus" (bar glyph fused to the chord),
+ * "Cc"→"C" (doubled-letter artifact — restricted to C/F so real flats
+ * like Bb/Eb survive), and "0"→"o" inside parens ("F2(n03)"→"F2(no3)").
+ */
+function chordTok(raw: string): { kind: TokKind; text: string } {
+  const t = raw.trim();
+  if (t === "") return { kind: "other", text: t };
+  if (BAR_TOKEN.test(t)) return { kind: "bar", text: t };
+  const norm = (s: string): string => {
+    if (s === "¢") s = "C";
+    if (/^([CF])\1$/i.test(s)) s = s[0]!.toUpperCase();
+    return s.replace(/\(([^)]*)\)/g, (_m, inner: string) => `(${inner.replace(/0/g, "o")})`);
+  };
+  for (const cand of [t, t.replace(/^[|I]+/, "")]) {
+    const n = norm(cand);
+    if (n !== "" && isChordLike(n)) return { kind: "chord", text: n };
+  }
+  // A paren piece that isn't a chord ("(To", "Pre-Chorus)") is a
+  // directional note — chords like "F2(no3)" matched above first.
+  if (t.startsWith("(") || t.endsWith(")")) return { kind: "note", text: t };
+  return { kind: "other", text: t };
+}
+
+// Word alternations must be non-capturing — a captured word lands in
+// m[1] and leaks into the label ("Intro" → "I" + "Intro" = "IIntro").
 const SECTION_WORDS: [RegExp, string][] = [
-  [/^verse\s*(\d+)?/i, "V"],
-  [/^chorus\s*(\d+)?/i, "C"],
-  [/^(refrain|reprise)\s*(\d+)?/i, "C"],
-  [/^pre[\s-]?chorus\s*(\d+)?/i, "P"],
-  [/^bridge\s*(\d+)?/i, "B"],
-  [/^tag\s*(\d+)?/i, "T"],
-  [/^(intro|instrumental)\s*(\d+)?/i, "I"],
-  [/^(outro|ending|interlude|vamp)\s*(\d+)?/i, "O"],
+  [/^verse\s*(\d+[a-z]?)?/i, "V"],
+  [/^chorus\s*(\d+[a-z]?)?/i, "C"],
+  [/^(?:refrain|reprise)\s*(\d+[a-z]?)?/i, "C"],
+  [/^pre[\s-]?chorus\s*(\d+[a-z]?)?/i, "P"],
+  [/^(?:the\s+)?instrumental(?:\s+bridge)?/i, "I"],
+  [/^bridge\s*(\d+[a-z]?)?/i, "B"],
+  [/^tag\s*(\d+[a-z]?)?/i, "T"],
+  [/^(?:intro|instrumental)\s*(\d+[a-z]?)?/i, "I"],
+  [/^(?:outro|ending|interlude|vamp)\s*(\d+[a-z]?)?/i, "O"],
 ];
 
 // Compact one-letter markers used by many charts: V, V1, C, B, P2, T.
@@ -93,7 +130,9 @@ function sectionLabel(text: string): string | null {
   const t = text.replace(/[()[\]]/g, "").trim();
   for (const [re, label] of SECTION_WORDS) {
     const m = re.exec(t);
-    if (m !== null && m[0].length >= t.replace(/\s*\d+\s*$/, "").trim().length - 1) {
+    // m[0]'s trailing "\s*" is padding, not coverage — "Chorus G" must not
+    // claim the line and swallow the chord.
+    if (m !== null && m[0].trimEnd().length >= t.replace(/\s*\d+\s*$/, "").trim().length - 1) {
       const num = (m[1] ?? m[2] ?? "").trim();
       return label + num;
     }
@@ -205,13 +244,14 @@ function columnSplit(page: PdfPageText): number | null {
   const step = Math.max(4, W / 60);
   let best: { x: number; w: number } | null = null;
   for (let x = W * 0.25; x <= W * 0.75; x += step) {
-    for (const w of [18, 24, 30, 40]) {
+    for (const w of [8, 12, 18, 24, 30, 40]) {
       const left = body.filter((s) => s.x + s.width <= x);
       const right = body.filter((s) => s.x >= x + w);
       if (left.length < 8 || right.length < 8 || left.length + right.length < body.length * 0.98)
         continue;
       const gapSpans = body.filter((s) => s.x < x + w && s.x + s.width > x);
-      if (gapSpans.length > body.length * 0.02) continue;
+      // Header/footer rows legitimately span the gutter — tolerate a few.
+      if (gapSpans.length > body.length * 0.05) continue;
       if (bottom - top < page.height * 0.3) continue;
       const score = w;
       if (best === null || score > best.w) best = { x, w: score };
@@ -239,6 +279,7 @@ interface Meta {
   key: string | null;
   capo: number | null;
   tempo: string | null;
+  timeSignature: string | null;
   ccli: string | null;
   copyright: string | null;
 }
@@ -252,7 +293,7 @@ function readMeta(text: string, meta: Meta): boolean {
     );
     return true;
   }
-  if ((m = /\bkey\s*(?:of|:|=)\s*([A-G][#b]?m?)\b/i.exec(t))) {
+  if ((m = /\bkey\s*(?:of|:|=|-)\s*([A-G][#b]?m?)\b/i.exec(t))) {
     meta.key = m[1]!;
     return true;
   }
@@ -260,8 +301,12 @@ function readMeta(text: string, meta: Meta): boolean {
     meta.capo = Number(m[1]);
     return true;
   }
-  if ((m = /\btempo\s*[:=]?\s*(\d{2,3})\b/i.exec(t)) ?? (m = /\b(\d{2,3})\s*bpm\b/i.exec(t))) {
+  if ((m = /\btempo\s*[:=-]?\s*(\d{2,3})\b/i.exec(t)) ?? (m = /\b(\d{2,3})\s*bpm\b/i.exec(t))) {
     meta.tempo = m[1]!;
+    return true;
+  }
+  if ((m = /\btime\s*[:=-]?\s*(\d\s*[/／]\s*\d)\b/i.exec(t))) {
+    meta.timeSignature = m[1]!.replace(/\s+/g, "");
     return true;
   }
   if ((m = /\bccli[^0-9]*(\d{4,})/i.exec(t))) {
@@ -344,16 +389,31 @@ interface Draft {
 function segment(lines: DocLine[], fileTitle: string): Draft[] {
   const med = bodySize(lines);
   const d: Draft = { title: "", titleSize: 0, titleLine: null, lines: [], pages: new Set() };
+  const scratch: Meta = { authors: [], key: null, capo: null, tempo: null, timeSignature: null, ccli: null, copyright: null };
   for (const l of lines) {
     if (FOOTER_RE.test(l.text)) continue;
     const isTitle =
+      // Only the first few lines can be the title — a large lyric line
+      // must not be swallowed as one when no real title exists.
+      d.lines.length <= 3 &&
       l.size >= med * 1.12 &&
       l.text !== "" &&
+      !l.text.startsWith("(") &&
       sectionLabel(l.text) === null &&
       !isChordRow(l) &&
+      // A byline at the top of the page is metadata, not the title.
+      !readMeta(l.text, scratch) &&
+      // Garbage font extraction can't name a song.
+      (l.text.match(/[A-Za-z0-9]/g)?.length ?? 0) >= 4 &&
       l.tokens.length <= 12;
     if (d.title === "" && isTitle) {
-      d.title = l.text.trim();
+      // The SongSelect brand mark often shares the title line; stray
+      // key-marker tails (" ) G") ride in on the same merge.
+      d.title = l.text
+        .trim()
+        .replace(/\s*[&,]?\s*SongSelect\b.*$/i, "")
+        .replace(/\s*\)+\s*[A-G][#b]?m?\s*$/i, "")
+        .trim();
       d.titleSize = l.size;
       d.titleLine = l;
       continue;
@@ -362,15 +422,29 @@ function segment(lines: DocLine[], fileTitle: string): Draft[] {
     d.lines.push(l);
     d.pages.add(l.page);
   }
-  if (d.title === "") d.title = fileTitle;
+  // A lone word ("COUNTRY" genre tag) is rarely the title when the
+  // filename says more.
+  if (d.title === "" || (!d.title.includes(" ") && fileTitle.includes(" "))) {
+    d.title = fileTitle;
+  }
   return [d];
 }
 
-/** Chord row: ≥60% chord-shaped tokens (and at least one). */
+/** Chord row: ≥60% of decisive tokens are chords (and at least one).
+ *  Bar lines and "(…)" directionals are layout — they don't vote. */
 function isChordRow(l: DocLine): boolean {
-  if (l.tokens.length === 0) return false;
-  const c = l.tokens.filter((t) => isChordLike(t.text)).length;
-  return c / l.tokens.length >= 0.6;
+  let chords = 0;
+  let decisive = 0;
+  for (const t of l.tokens) {
+    const k = chordTok(t.text).kind;
+    if (k === "chord") {
+      chords++;
+      decisive++;
+    } else if (k === "other") {
+      decisive++;
+    }
+  }
+  return chords >= 1 && chords >= decisive * 0.6;
 }
 
 /**
@@ -406,22 +480,32 @@ function leadingLabel(
   return null;
 }
 
-/** Anchor a chord row onto the lyric line that follows it. */
-function anchorChords(chord: DocLine, lyric: DocLine): ChordAnnotation[] {
+/** Anchor a chord row onto the lyric line that follows it. Bar tokens
+ *  are skipped; "(…)" directional tokens come back as `note`. */
+function anchorChords(
+  chord: DocLine,
+  lyric: DocLine,
+): { chords: ChordAnnotation[]; note: string } {
   const charW = Math.max(0.5, (lyric.x1 - lyric.x0) / Math.max(lyric.text.length, 1));
-  const out: ChordAnnotation[] = [];
+  const chords: ChordAnnotation[] = [];
+  const notes: string[] = [];
   for (const t of chord.tokens) {
-    const offset = Math.round((t.x - lyric.x0) / charW);
-    out.push({
-      offset: Math.max(0, Math.min(offset, lyric.text.length)),
-      chord: parseChord(t.text),
-    });
+    const tok = chordTok(t.text);
+    if (tok.kind === "chord") {
+      const offset = Math.round((t.x - lyric.x0) / charW);
+      chords.push({
+        offset: Math.max(0, Math.min(offset, lyric.text.length)),
+        chord: parseChord(tok.text),
+      });
+    } else if (tok.kind === "note") {
+      notes.push(tok.text);
+    }
   }
-  return out;
+  return { chords, note: notes.join(" ") };
 }
 
 function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
-  const meta: Meta = { authors: [], key: null, capo: null, tempo: null, ccli: null, copyright: null };
+  const meta: Meta = { authors: [], key: null, capo: null, tempo: null, timeSignature: null, ccli: null, copyright: null };
   const warnings: string[] = [];
   const lines = [...d.lines].sort((a, b) => a.page - b.page || a.y - b.y);
 
@@ -449,6 +533,14 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
   }
   const body = lines.slice(bodyStart);
 
+  // Median lyric char width — standalone chord lines store offsets in
+  // character columns, so pixel offsets must be scaled down.
+  const lyricWidths = body
+    .filter((l) => !isChordRow(l) && l.text.length > 10)
+    .map((l) => (l.x1 - l.x0) / l.text.length)
+    .sort((a, b) => a - b);
+  const lyricCharW = Math.max(4, lyricWidths[Math.floor(lyricWidths.length / 2)] ?? 7);
+
   const sections: SongSection[] = [];
   let section: SongSection = {
     id: uuidv7() as SongSection["id"],
@@ -462,24 +554,50 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
   let explicitSections = false;
 
   const pushChordLine = (chord: DocLine) => {
+    const chords: ChordAnnotation[] = [];
+    const notes: string[] = [];
+    for (const t of chord.tokens) {
+      const tok = chordTok(t.text);
+      if (tok.kind === "chord") {
+        chords.push({
+          offset: Math.round((t.x - chord.x0) / lyricCharW),
+          chord: parseChord(tok.text),
+        });
+      } else if (tok.kind === "note") {
+        notes.push(tok.text);
+      }
+    }
     section.lines.push({
-      text: "",
-      chords: chord.tokens.map((t) => ({ offset: Math.round(t.x - chord.x0), chord: parseChord(t.text) })),
+      text: notes.join(" "),
+      chords,
       breakBefore: "none",
       prefix: null,
-      kind: "chord",
+      // A "(To …)" row keeps its note as line text — that renders, while
+      // a chord-kind line's text is dropped on serialize.
+      kind: notes.length > 0 ? "lyric" : "chord",
       lang: null,
     });
   };
 
   for (const l0 of body) {
     let l = l0;
+    // A running header/footer repeats the song title with a page number
+    // ("Your Words - 2") — drop it before it joins a lyric line.
+    const titleRun = /^(.*?)\s+-\s*\d{1,2}\s*$/.exec(l.text);
+    const isTitleRun =
+      titleRun !== null &&
+      (titleRun[1]!.trim().toLowerCase() === d.title.toLowerCase() ||
+        titleRun[1]!.trim().toLowerCase() === fileTitle.toLowerCase());
     // Capture before dropping — readTailMeta pulls metadata out of lines
     // FOOTER_RE would otherwise swallow whole.
-    if (readTailMeta(l.text, meta) || FOOTER_RE.test(l.text)) continue;
+    if (isTitleRun || readTailMeta(l.text, meta) || FOOTER_RE.test(l.text)) continue;
     const label = sectionLabel(l.text);
     if (label !== null) {
       explicitSections = true;
+      // A pending chord row ends at the boundary — it belongs to the
+      // section that's closing (instrumental rows, "(To …)" turns).
+      if (pendingChord !== null) pushChordLine(pendingChord);
+      pendingChord = null;
       sections.push({
         id: uuidv7() as SongSection["id"],
         type: sectionTypeOf(label),
@@ -488,7 +606,6 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
         options: {},
       });
       section = sections[sections.length - 1]!;
-      pendingChord = null;
       continue;
     }
     // The label may share the line with the first chord row or lyric —
@@ -505,6 +622,8 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       (isChordRow(head.rest) ||
         /\d/.test(head.label) ||
         head.headText.endsWith(":") ||
+        // Multiword labels ("The Instrumental Bridge") aren't lyric words.
+        head.headText.includes(" ") ||
         (/^[vtpcb]\d*$/i.test(head.headText) && !isChordRow(head.rest)))
     ) {
       explicitSections = true;
@@ -521,9 +640,16 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       l = head.rest;
     }
     if (isChordRow(l)) {
-      // Stack consecutive chord rows into one annotation row set.
+      // Stack consecutive chord rows into one annotation row set — unless
+      // the pending row carries bar lines, which marks it as a standalone
+      // instrumental row ("| F2 | Am | G(4) |") to keep on its own line.
       if (pendingChord !== null) {
-        pendingChord.tokens.push(...l.tokens);
+        if (pendingChord.tokens.some((t) => chordTok(t.text).kind === "bar")) {
+          pushChordLine(pendingChord);
+          pendingChord = { ...l, tokens: [...l.tokens] };
+        } else {
+          pendingChord.tokens.push(...l.tokens);
+        }
       } else {
         pendingChord = { ...l, tokens: [...l.tokens] };
       }
@@ -538,9 +664,55 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       const rest = l.tokens.slice(1);
       l = { ...l, tokens: rest, text: rest.map((t) => t.text).join(" "), x0: rest[0]!.x };
     }
+    // Drop stray bar/underscore tokens — glyph artifacts, not lyrics.
+    const kept = l.tokens.filter((t) => !/^[_|¦‖]+$/.test(t.text));
+    if (kept.length === 0) continue;
+    if (kept.length !== l.tokens.length) {
+      l = { ...l, tokens: kept, text: kept.map((t) => t.text).join(" "), x0: kept[0]!.x };
+    }
+    // Chords rendered at lyric height overlap a neighbor's x-extent
+    // (same baseline, glyph drawn above the line). Pull them out and
+    // anchor them — leaving them in pollutes the lyric text.
+    const inline: Token[] = [];
+    const lyricToks: Token[] = [];
+    for (let i = 0; i < l.tokens.length; i++) {
+      const t = l.tokens[i]!;
+      const prev = l.tokens[i - 1];
+      const next = l.tokens[i + 1];
+      const overlaps =
+        (prev !== undefined && prev.x + prev.w > t.x + 0.5) ||
+        (next !== undefined && t.x + t.w > next.x + 0.5);
+      if (overlaps && chordTok(t.text).kind === "chord") {
+        inline.push(t);
+      } else {
+        lyricToks.push(t);
+      }
+    }
+    if (inline.length > 0 && lyricToks.length > 0) {
+      l = {
+        ...l,
+        tokens: lyricToks,
+        text: lyricToks.map((t) => t.text).join(" "),
+        x0: lyricToks[0]!.x,
+        x1: Math.max(...lyricToks.map((t) => t.x + t.w)),
+      };
+    }
+    const anchored =
+      pendingChord !== null ? anchorChords(pendingChord, l) : { chords: [], note: "" };
+    if (inline.length > 0) {
+      const charW = Math.max(0.5, (l.x1 - l.x0) / Math.max(l.text.length, 1));
+      for (const t of inline) {
+        const offset = Math.round((t.x - l.x0) / charW);
+        anchored.chords.push({
+          offset: Math.max(0, Math.min(offset, l.text.length)),
+          chord: parseChord(chordTok(t.text).text),
+        });
+      }
+      anchored.chords.sort((a, b) => a.offset - b.offset);
+    }
     const lyric: LyricLine = {
-      text: l.text,
-      chords: pendingChord !== null ? anchorChords(pendingChord, l) : [],
+      text: l.text + (anchored.note !== "" ? ` ${anchored.note}` : ""),
+      chords: anchored.chords,
       breakBefore: "none",
       prefix,
       kind: "lyric",
@@ -569,7 +741,7 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
     ccliNumber: meta.ccli,
     defaultKey: meta.key,
     tempo: meta.tempo,
-    timeSignature: null,
+    timeSignature: meta.timeSignature,
     aka: null,
     keyLine: null,
     theme: null,
@@ -584,7 +756,7 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
         name: "Default",
         key: meta.key,
         tempo: meta.tempo,
-        timeSignature: null,
+        timeSignature: meta.timeSignature,
         capo: meta.capo,
         notes: null,
         sequence: realSections.map((s) => ({
@@ -629,13 +801,14 @@ export function classifyPdfPages(pages: readonly PdfPageText[], fileName: string
   const all: DocLine[] = [];
   for (const page of pages) {
     const gutter = columnSplit(page);
-    const lines = linesOf(page);
     if (gutter === null) {
-      all.push(...lines);
+      all.push(...linesOf(page));
     } else {
-      // Two-column layout: emit the left column's lines, then the right's —
-      // keeping y-order inside each column.
-      all.push(...lines.filter((l) => l.x0 < gutter), ...lines.filter((l) => l.x0 >= gutter));
+      // Two-column layout: line-group each column separately — running
+      // linesOf first would merge both columns' tokens into one line.
+      const left: PdfPageText = { ...page, spans: page.spans.filter((s) => s.x < gutter) };
+      const right: PdfPageText = { ...page, spans: page.spans.filter((s) => s.x >= gutter) };
+      all.push(...linesOf(left), ...linesOf(right));
     }
   }
   const drafts = segment(all, fileTitle);
