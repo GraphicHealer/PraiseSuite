@@ -1,20 +1,24 @@
 import { useEffect, useState, type ReactNode } from "react";
 import type { Service } from "@praisesuite/core";
-import { mdiCogOutline, mdiLogout, mdiMusicBoxMultipleOutline, mdiWeatherNight, mdiWhiteBalanceSunny } from "@mdi/js";
+import { mdiCogOutline, mdiFilePdfBox, mdiLogout, mdiMusicBoxMultipleOutline, mdiWeatherNight, mdiWhiteBalanceSunny } from "@mdi/js";
 import { api, ApiError } from "./api.js";
 import { Icon } from "./components/Icon.js";
 import { MainPage } from "./pages/MainPage.js";
 import { DialogProvider } from "./components/Dialog.js";
 import { PresentPage } from "./pages/PresentPage.js";
 import { SettingsPage } from "./pages/SettingsPage.js";
+import { PdfImportPage } from "./pages/PdfImportPage.js";
 import { PrintWindow } from "./PrintPreview.js";
 import { PresentModeMenu, type ModeChoice } from "./components/PresentModeMenu.js";
 
-type Page = "main" | "import" | "present" | "settings";
+type Page = "main" | "import" | "pdfimport" | "present" | "settings";
 
-// Import lives inside Settings now (OpenSong's settings-window model) —
-// only Settings remains a top-level nav entry.
-const NAV: { id: Page; label: string; icon: string }[] = [{ id: "settings", label: "Settings", icon: mdiCogOutline }];
+// Import lives inside Settings now (OpenSong's settings-window model).
+// PDF import is a separate tool — scanned/OCR conversion, not OpenSong files.
+const NAV: { id: Page; label: string; icon: string }[] = [
+  { id: "pdfimport", label: "PDF Import", icon: mdiFilePdfBox },
+  { id: "settings", label: "Settings", icon: mdiCogOutline },
+];
 
 interface PsBridge {
   setDisplayMode?: (mode: string) => Promise<string>;
@@ -267,6 +271,7 @@ export function App(): ReactNode {
               onImport={() => setPage("import")}
             />
           )}
+          {page === "pdfimport" && <PdfImportPage />}
           {(page === "import" || page === "settings") && (
             <SettingsPage
               initialSection={page === "import" ? "import" : "styles"}

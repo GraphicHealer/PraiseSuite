@@ -19,6 +19,7 @@ export * from "./application/presentation/plan.js";
 export * from "./application/presentation/style.js";
 export * from "./application/scripture.js";
 export * from "./import/opensong/lyrics.js";
+export * from "./import/pdf/classify.js";
 export * from "./import/opensong/song.js";
 export * from "./import/opensong/set.js";
 export * from "./import/opensong/duplicates.js";

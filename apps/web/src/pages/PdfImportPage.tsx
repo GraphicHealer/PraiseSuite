@@ -1,0 +1,288 @@
+import { useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  chordSheetHtml,
+  classifyPdfPages,
+  serializeOpenSongLyrics,
+  serializeOpenSongSong,
+  type PdfSongDraft,
+} from "@praisesuite/core";
+import {
+  mdiCompare,
+  mdiFilePdfBox,
+  mdiFileMultipleOutline,
+  mdiImport,
+  mdiTextSearch,
+} from "@mdi/js";
+import { api, type ImportReport } from "../api.js";
+import { Icon } from "../components/Icon.js";
+import { extractPdf, type ExtractedPdf } from "../pdf/extract.js";
+
+const btn =
+  "rounded border border-zinc-300 px-3 py-1.5 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800";
+const btnPrimary =
+  "rounded bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50";
+
+interface PdfJob {
+  fileName: string;
+  status: "queued" | "extracting" | "ready" | "error";
+  progress: string;
+  extraction?: ExtractedPdf;
+  drafts: PdfSongDraft[];
+  error?: string;
+}
+
+function songXml(draft: PdfSongDraft): string {
+  return serializeOpenSongSong(draft.song);
+}
+
+export function PdfImportPage(): ReactNode {
+  const [jobs, setJobs] = useState<PdfJob[]>([]);
+  const [sel, setSel] = useState<{ job: number; draft: number } | null>(null);
+  const [compare, setCompare] = useState(false);
+  const [comparePage, setComparePage] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [report, setReport] = useState<ImportReport | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const processing = useRef(false);
+
+  const process = async (files: File[]) => {
+    if (files.length === 0) return;
+    setReport(null);
+    const start = jobs.length;
+    const next = [...jobs];
+    for (const f of files)
+      next.push({ fileName: f.name, status: "queued", progress: "queued", drafts: [] });
+    setJobs(next);
+    if (processing.current) return;
+    processing.current = true;
+    try {
+      for (let i = start; i < start + files.length; i++) {
+        const f = files[i - start]!;
+        const update = (patch: Partial<PdfJob>) =>
+          setJobs((prev) => prev.map((j, k) => (k === i ? { ...j, ...patch } : j)));
+        update({ status: "extracting", progress: "opening" });
+        try {
+          const extraction = await extractPdf(await f.arrayBuffer(), (m) =>
+            update({ progress: m }),
+          );
+          update({ progress: "interpreting" });
+          const drafts = classifyPdfPages(extraction.pages, f.name.replace(/\.pdf$/i, ""));
+          update({ status: "ready", progress: "", extraction, drafts });
+          setSel((cur) => cur ?? { job: i, draft: 0 });
+        } catch (e) {
+          update({ status: "error", error: (e as Error).message, progress: "" });
+        }
+      }
+    } finally {
+      processing.current = false;
+    }
+  };
+
+  const pick = (list: FileList | null) => {
+    if (list === null) return;
+    void process(Array.from(list).filter((f) => /\.pdf$/i.test(f.name)));
+    if (inputRef.current !== null) inputRef.current.value = "";
+  };
+
+  const job = sel !== null ? jobs[sel.job] : undefined;
+  const draft = job?.drafts[sel?.draft ?? 0];
+  const lyrics = useMemo(
+    () => (draft !== undefined ? serializeOpenSongLyrics(draft.song) : ""),
+    [draft],
+  );
+  const sheet = useMemo(
+    () => (draft !== undefined ? chordSheetHtml(draft.song, {}) : ""),
+    [draft],
+  );
+
+  const readyDrafts = jobs.flatMap((j, ji) => j.drafts.map((d, di) => ({ ji, di, d, j })));
+
+  const doImport = async () => {
+    setBusy(true);
+    setReport(null);
+    setError("");
+    try {
+      const files = readyDrafts.map(({ d, j }) => ({
+        path:
+          j.drafts.length > 1
+            ? `${j.fileName.replace(/\.pdf$/i, "")} - ${d.title}`
+            : j.fileName.replace(/\.pdf$/i, ""),
+        text: songXml(d),
+      }));
+      setReport(await api.importRun(files, "skip"));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex h-full flex-col p-4">
+      <div className="mb-3 flex items-center gap-3">
+        <h1 className="text-lg font-semibold">PDF Import</h1>
+        <label className={btn}>
+          <Icon path={mdiFileMultipleOutline} /> Add PDFs…
+          <input
+            ref={inputRef}
+            type="file"
+            multiple
+            accept=".pdf,application/pdf"
+            className="hidden"
+            onChange={(e) => pick(e.target.files)}
+          />
+        </label>
+        {readyDrafts.length > 0 && (
+          <button disabled={busy} className={btnPrimary} onClick={() => void doImport()}>
+            <Icon path={mdiImport} /> Import {readyDrafts.length} song(s)
+          </button>
+        )}
+        {draft !== undefined && (
+          <label className="ml-auto flex items-center gap-1.5 text-sm">
+            <input type="checkbox" checked={compare} onChange={(e) => setCompare(e.target.checked)} />
+            <Icon path={mdiCompare} /> Compare view
+          </label>
+        )}
+      </div>
+      {error !== "" && <p className="mb-3 text-sm text-red-600">{error}</p>}
+      {report !== null && (
+        <div className="mb-3 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm dark:border-emerald-900 dark:bg-emerald-950">
+          Imported {report.importedSongs} song(s); {report.skippedFiles} skipped,{" "}
+          {report.failed.length} failed.
+        </div>
+      )}
+
+      <div className="flex min-h-0 flex-1 gap-4">
+        {/* File + detected-song list */}
+        <div className="w-72 shrink-0 overflow-auto">
+          {jobs.length === 0 && (
+            <div className="rounded border border-dashed border-zinc-300 p-6 text-center text-sm text-zinc-500 dark:border-zinc-700">
+              <Icon path={mdiFilePdfBox} />
+              <p className="mt-2">
+                Drop one or more chord-sheet PDFs here. OpenSong prints and SongSelect charts are
+                read from the text layer; scanned pages go through OCR.
+              </p>
+            </div>
+          )}
+          {jobs.map((j, ji) => (
+            <div key={ji} className="mb-2 rounded border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="flex items-center gap-1.5 text-sm font-medium">
+                <Icon path={mdiFilePdfBox} /> {j.fileName}
+              </div>
+              {j.status === "extracting" && (
+                <div className="mt-1 text-xs text-zinc-500">
+                  <Icon path={mdiTextSearch} /> {j.progress}
+                </div>
+              )}
+              {j.status === "error" && (
+                <div className="mt-1 text-xs text-red-600">{j.error}</div>
+              )}
+              {j.status === "ready" && (
+                <ul className="mt-2 space-y-1">
+                  {j.drafts.length === 0 && (
+                    <li className="text-xs text-amber-600">no songs detected</li>
+                  )}
+                  {j.drafts.map((d, di) => (
+                    <li key={di}>
+                      <button
+                        onClick={() => {
+                          setSel({ job: ji, draft: di });
+                          setComparePage(0);
+                        }}
+                        className={`w-full rounded px-2 py-1 text-left text-sm ${
+                          sel?.job === ji && sel.draft === di
+                            ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200"
+                            : "hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                        }`}
+                      >
+                        {d.title}
+                        <span className="ml-1 text-xs text-zinc-400">
+                          {d.pages.length > 0 && `p${d.pages.join(",")}`}
+                          {d.song.sections.length > 0 && ` · ${d.song.sections.length} sections`}
+                        </span>
+                        {d.warnings.length > 0 && (
+                          <span className="ml-1 text-xs text-amber-600">({d.warnings.join("; ")})</span>
+                        )}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* Preview */}
+        <div className="min-w-0 flex-1 overflow-auto">
+          {draft === undefined && jobs.length > 0 && (
+            <div className="p-6 text-center text-sm text-zinc-500">
+              Pick a detected song to preview what the editor will see.
+            </div>
+          )}
+          {draft !== undefined && (
+            <div>
+              <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+                <span className="font-medium">{draft.title}</span>
+                {draft.authors.length > 0 && <span className="text-zinc-500">{draft.authors.join("; ")}</span>}
+                {draft.defaultKey !== null && <span className="text-zinc-500">key {draft.defaultKey}</span>}
+                {draft.capo !== null && <span className="text-zinc-500">capo {draft.capo}</span>}
+                {draft.ccliNumber !== null && <span className="text-zinc-500">CCLI {draft.ccliNumber}</span>}
+                {job?.extraction?.usedOcr === true && (
+                  <span className="rounded bg-amber-100 px-1.5 text-xs text-amber-800 dark:bg-amber-900 dark:text-amber-200">
+                    OCR
+                  </span>
+                )}
+              </div>
+
+              {!compare && (
+                <pre className="min-h-96 rounded border border-zinc-200 bg-white p-4 font-mono text-sm whitespace-pre-wrap dark:border-zinc-800 dark:bg-zinc-900">
+                  {lyrics}
+                </pre>
+              )}
+
+              {compare && (
+                <div className="flex gap-3">
+                  <div className="flex-1">
+                    <div className="mb-1 flex items-center gap-2 text-xs text-zinc-500">
+                      Original
+                      {(job?.extraction?.pageImages.length ?? 0) > 1 && (
+                        <select
+                          className="rounded border border-zinc-300 bg-transparent px-1 dark:border-zinc-700"
+                          value={comparePage}
+                          onChange={(e) => setComparePage(Number(e.target.value))}
+                        >
+                          {job?.extraction?.pageImages.map((_, i) => (
+                            <option key={i} value={i}>
+                              page {i + 1}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    {job?.extraction?.pageImages[comparePage] !== undefined && (
+                      <img
+                        src={job.extraction.pageImages[comparePage]}
+                        alt={`source page ${comparePage + 1}`}
+                        className="w-full rounded border border-zinc-200 dark:border-zinc-800"
+                      />
+                    )}
+                  </div>
+                  <div className="flex-1">
+                    <div className="mb-1 text-xs text-zinc-500">Interpreted (PraiseSuite print)</div>
+                    <iframe
+                      title="interpreted sheet"
+                      srcDoc={sheet}
+                      sandbox=""
+                      className="h-[1100px] w-full rounded border border-zinc-200 bg-white dark:border-zinc-800"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
