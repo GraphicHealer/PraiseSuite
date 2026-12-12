@@ -52,6 +52,8 @@ interface Token {
 
 interface DocLine {
   page: number;
+  /** Page height — bottom-of-page lines get footer-boilerplate handling. */
+  pageH: number;
   x0: number;
   x1: number;
   y: number;
@@ -100,7 +102,8 @@ function chordTok(raw: string): { kind: TokKind; text: string } {
     if (/^([CF])\1$/i.test(s)) s = s[0]!.toUpperCase();
     return s.replace(/\(([^)]*)\)/g, (_m, inner: string) => `(${inner.replace(/0/g, "o")})`);
   };
-  for (const cand of [t, t.replace(/^[|I[{]+/, "")]) {
+  // Bars fused to chords misread as "l"/"1"/"I"/"[": "lC"→"C", "1G"→"G".
+  for (const cand of [t, t.replace(/^[|I[{]+/, ""), t.replace(/^[l1](?=[A-G])/, "")]) {
     const n = norm(cand);
     if (n !== "" && isChordLike(n)) return { kind: "chord", text: n };
   }
@@ -224,12 +227,23 @@ function linesOf(page: PdfPageText): DocLine[] {
       }
       glue = endsDash;
     }
-    // OCR misreads bar glyphs constantly ("[", "!", "{" …) — on a row that
-    // already has a real "|", ambiguous punctuation is another bar. "¢"/"©"
-    // stay out: those are C-chord reads, handled by chordTok's normalization.
-    if (merged.some((t) => BAR_TOKEN.test(t.text))) {
+    // OCR misreads bar glyphs constantly ("l", "1", "I", "!", "[" …) — on a
+    // row that already has a real "|", where every token is a lone
+    // ambiguous glyph, or where non-chord tokens are all lone glyphs
+    // ("l C l l Csus l l"), they are bars. "¢"/"©" stay out: those are
+    // C-chord reads, handled by chordTok's normalization.
+    const loneGlyph = /^[|lI1i!¡[\]{}]$/;
+    const hasBar = merged.some((t) => BAR_TOKEN.test(t.text));
+    const allGlyph =
+      merged.length > 0 &&
+      merged.every((t) => /^[|lI1i!¡[\]{}¢©¦‖]$/.test(t.text));
+    const chordsAndGlyphs =
+      merged.length > 1 &&
+      merged.some((t) => chordTok(t.text).kind === "chord") &&
+      merged.every((t) => loneGlyph.test(t.text) || chordTok(t.text).kind === "chord");
+    if (hasBar || allGlyph || chordsAndGlyphs) {
       for (const t of merged) {
-        t.text = t.text.replace(/^[[\]{}!¡]+/, "|");
+        t.text = t.text.replace(/^[lI1i!¡[\]{}]+/, "|");
       }
     }
     const x0 = Math.min(...ls.map((s) => s.x));
@@ -237,6 +251,7 @@ function linesOf(page: PdfPageText): DocLine[] {
     const size = Math.max(...ls.map((s) => s.size ?? s.height));
     return {
       page: page.page,
+      pageH: page.height,
       x0,
       x1,
       y,
@@ -341,9 +356,10 @@ function readMeta(text: string, meta: Meta): boolean {
     return true;
   }
   if ((m = /\bccli[^0-9]*(\d{4,})/i.exec(t))) {
-    // "CCLI Song #" is the song's number; "CCLI License #" is the
-    // church's — the song number wins when both appear.
-    if (meta.ccli === null || /\bsong\b/i.test(t)) meta.ccli = m[1]!;
+    // "CCLI License #" is the church's license, never the song's number —
+    // consume the line without capturing.
+    if (!/\blicen[cs]e\b/i.test(t) && (meta.ccli === null || /\bsong\b/i.test(t)))
+      meta.ccli = m[1]!;
     return true;
   }
   if (/(?:©|\(c\)|copyright)/i.test(t) && t.length < 160) {
@@ -367,7 +383,8 @@ function readTailMeta(text: string, meta: Meta): boolean {
     return true;
   }
   if ((m = /\bccli[^0-9]*(\d{4,})/i.exec(t))) {
-    if (meta.ccli === null || /\bsong\b/i.test(t)) meta.ccli = m[1]!;
+    if (!/\blicen[cs]e\b/i.test(t) && (meta.ccli === null || /\bsong\b/i.test(t)))
+      meta.ccli = m[1]!;
     return true;
   }
   // Attribution line in the footer ("Words and music by X") — feed the
@@ -676,7 +693,13 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       isTitleRun ||
       readTailMeta(l.text, meta) ||
       FOOTER_RE.test(l.text) ||
-      /^[\s\-–—_.·,*'"`~^°]+$/u.test(l.text)
+      /^[\s\-–—_.·,*'"`~^°]+$/u.test(l.text) ||
+      // Bottom-of-page boilerplate that survived OCR garbling — "Liceuse",
+      // "SongSeIect", stray rights lines — never lyric content.
+      (l.y > 0.85 * l.pageH &&
+        /\blicen[cs]e\b|\breserved\b|songselect|terms of use|\bccl|\bwww\.|©|\(c\)|no part|duplicat|permission/i.test(
+          l.text,
+        ))
     )
       continue;
     // A lone chord token ("c", "B", "G/B") is a floating chord above the
