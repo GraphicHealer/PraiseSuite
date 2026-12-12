@@ -2,15 +2,19 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
 import {
   chordSheetHtml,
   classifyPdfPages,
+  parseOpenSongLyrics,
   serializeOpenSongLyrics,
   serializeOpenSongSong,
   type PdfSongDraft,
+  type SongSection,
 } from "@praisesuite/core";
 import {
-  mdiCompare,
+  mdiChevronLeft,
+  mdiChevronRight,
   mdiFilePdfBox,
   mdiFileMultipleOutline,
   mdiImport,
+  mdiPencil,
   mdiTextSearch,
 } from "@mdi/js";
 import { api, type ImportReport } from "../api.js";
@@ -21,6 +25,8 @@ const btn =
   "rounded border border-zinc-300 px-3 py-1.5 text-sm hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800";
 const btnPrimary =
   "rounded bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50";
+const input =
+  "rounded border border-zinc-300 bg-transparent px-2 py-1 text-sm dark:border-zinc-700";
 
 interface PdfJob {
   fileName: string;
@@ -31,15 +37,32 @@ interface PdfJob {
   error?: string;
 }
 
-function songXml(draft: PdfSongDraft): string {
-  return serializeOpenSongSong(draft.song);
+/** User edits for one detected song — starts as the classifier's output. */
+interface DraftEdit {
+  title: string;
+  author: string;
+  lyrics: string;
+}
+
+/** XML text-content escaping (OpenSong writes '"' literal in elements). */
+function escXml(t: string): string {
+  return t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Serialize the draft's Song, splicing in the user's edited lyrics/title. */
+function songXml(draft: PdfSongDraft, edit: DraftEdit): string {
+  return serializeOpenSongSong(draft.song)
+    .replace(/<title>[\s\S]*?<\/title>/, `<title>${escXml(edit.title)}</title>`)
+    .replace(/<author>[\s\S]*?<\/author>/, `<author>${escXml(edit.author)}</author>`)
+    .replace(/<lyrics>[\s\S]*?<\/lyrics>/, `<lyrics>${escXml(edit.lyrics)}</lyrics>`);
 }
 
 export function PdfImportPage(): ReactNode {
   const [jobs, setJobs] = useState<PdfJob[]>([]);
   const [sel, setSel] = useState<{ job: number; draft: number } | null>(null);
-  const [compare, setCompare] = useState(false);
-  const [comparePage, setComparePage] = useState(0);
+  const [edits, setEdits] = useState<Record<string, DraftEdit>>({});
+  const [pageIx, setPageIx] = useState(0);
+  const [showRender, setShowRender] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [report, setReport] = useState<ImportReport | null>(null);
@@ -87,29 +110,72 @@ export function PdfImportPage(): ReactNode {
 
   const job = sel !== null ? jobs[sel.job] : undefined;
   const draft = job?.drafts[sel?.draft ?? 0];
-  const lyrics = useMemo(
-    () => (draft !== undefined ? serializeOpenSongLyrics(draft.song) : ""),
-    [draft],
-  );
-  const sheet = useMemo(
-    () => (draft !== undefined ? chordSheetHtml(draft.song, {}) : ""),
-    [draft],
-  );
+  const selKey = sel !== null ? `${sel.job}.${sel.draft}` : "";
 
+  /** Current edit buffer — lazily seeded from the classifier output. */
+  const edit = useMemo<DraftEdit>(() => {
+    if (draft === undefined)
+      return { title: "", author: "", lyrics: "" };
+    return (
+      edits[selKey] ?? {
+        title: draft.title,
+        author: draft.authors.join("; "),
+        lyrics: serializeOpenSongLyrics(draft.song),
+      }
+    );
+  }, [draft, edits, selKey]);
+
+  const patchEdit = (patch: Partial<DraftEdit>) => {
+    if (draft === undefined) return;
+    setEdits((prev) => ({ ...prev, [selKey]: { ...edit, ...patch } }));
+  };
+
+  const edited = (key: string) => edits[key] !== undefined;
+
+  // Flatten every detected song across the batch for Prev/Next navigation.
   const readyDrafts = jobs.flatMap((j, ji) => j.drafts.map((d, di) => ({ ji, di, d, j })));
+  const flatIx = readyDrafts.findIndex((x) => x.ji === sel?.job && x.di === sel?.draft);
+  const goFlat = (ix: number) => {
+    const t = readyDrafts[ix];
+    if (t !== undefined) {
+      setSel({ job: t.ji, draft: t.di });
+      setPageIx(0);
+    }
+  };
+
+  // Live render of the EDITED lyrics — re-parse then draw the print sheet.
+  const sheet = useMemo(() => {
+    if (draft === undefined || !showRender) return "";
+    const parsed = parseOpenSongLyrics(edit.lyrics);
+    const sections: SongSection[] = parsed.sections.map((s, i) => ({
+      ...s,
+      id: `edit-${i}` as SongSection["id"],
+    }));
+    return chordSheetHtml(
+      { ...draft.song, title: edit.title, authors: edit.author.split(";").map((a) => a.trim()).filter((a) => a !== ""), sections },
+      {},
+    );
+  }, [draft, edit, showRender]);
 
   const doImport = async () => {
     setBusy(true);
     setReport(null);
     setError("");
     try {
-      const files = readyDrafts.map(({ d, j }) => ({
-        path:
-          j.drafts.length > 1
-            ? `${j.fileName.replace(/\.pdf$/i, "")} - ${d.title}`
-            : j.fileName.replace(/\.pdf$/i, ""),
-        text: songXml(d),
-      }));
+      const files = readyDrafts.map(({ d, j, ji, di }) => {
+        const e = edits[`${ji}.${di}`] ?? {
+          title: d.title,
+          author: d.authors.join("; "),
+          lyrics: serializeOpenSongLyrics(d.song),
+        };
+        return {
+          path:
+            j.drafts.length > 1
+              ? `${j.fileName.replace(/\.pdf$/i, "")} - ${e.title}`
+              : j.fileName.replace(/\.pdf$/i, ""),
+          text: songXml(d, e),
+        };
+      });
       setReport(await api.importRun(files, "skip"));
     } catch (e) {
       setError((e as Error).message);
@@ -117,6 +183,9 @@ export function PdfImportPage(): ReactNode {
       setBusy(false);
     }
   };
+
+  const images = job?.extraction?.pageImages ?? [];
+  const pageImg = images[Math.min(pageIx, images.length - 1)];
 
   return (
     <div className="flex h-full flex-col p-4">
@@ -139,10 +208,29 @@ export function PdfImportPage(): ReactNode {
           </button>
         )}
         {draft !== undefined && (
-          <label className="ml-auto flex items-center gap-1.5 text-sm">
-            <input type="checkbox" checked={compare} onChange={(e) => setCompare(e.target.checked)} />
-            <Icon path={mdiCompare} /> Compare view
-          </label>
+          <div className="ml-auto flex items-center gap-2">
+            <label className="flex items-center gap-1.5 text-sm">
+              <input
+                type="checkbox"
+                checked={showRender}
+                onChange={(e) => setShowRender(e.target.checked)}
+              />
+              Preview
+            </label>
+            <button className={btn} disabled={flatIx <= 0} onClick={() => goFlat(flatIx - 1)}>
+              <Icon path={mdiChevronLeft} /> Prev
+            </button>
+            <span className="text-sm text-zinc-500">
+              {flatIx + 1} / {readyDrafts.length}
+            </span>
+            <button
+              className={btn}
+              disabled={flatIx < 0 || flatIx >= readyDrafts.length - 1}
+              onClick={() => goFlat(flatIx + 1)}
+            >
+              Next <Icon path={mdiChevronRight} />
+            </button>
+          </div>
         )}
       </div>
       {error !== "" && <p className="mb-3 text-sm text-red-600">{error}</p>}
@@ -155,7 +243,7 @@ export function PdfImportPage(): ReactNode {
 
       <div className="flex min-h-0 flex-1 gap-4">
         {/* File + detected-song list */}
-        <div className="w-72 shrink-0 overflow-auto">
+        <div className="w-64 shrink-0 overflow-auto">
           {jobs.length === 0 && (
             <div className="rounded border border-dashed border-zinc-300 p-6 text-center text-sm text-zinc-500 dark:border-zinc-700">
               <Icon path={mdiFilePdfBox} />
@@ -183,51 +271,69 @@ export function PdfImportPage(): ReactNode {
                   {j.drafts.length === 0 && (
                     <li className="text-xs text-amber-600">no songs detected</li>
                   )}
-                  {j.drafts.map((d, di) => (
-                    <li key={di}>
-                      <button
-                        onClick={() => {
-                          setSel({ job: ji, draft: di });
-                          setComparePage(0);
-                        }}
-                        className={`w-full rounded px-2 py-1 text-left text-sm ${
-                          sel?.job === ji && sel.draft === di
-                            ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200"
-                            : "hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                        }`}
-                      >
-                        {d.title}
-                        <span className="ml-1 text-xs text-zinc-400">
-                          {d.pages.length > 0 && `p${d.pages.join(",")}`}
-                          {d.song.sections.length > 0 && ` · ${d.song.sections.length} sections`}
-                        </span>
-                        {d.warnings.length > 0 && (
-                          <span className="ml-1 text-xs text-amber-600">({d.warnings.join("; ")})</span>
-                        )}
-                      </button>
-                    </li>
-                  ))}
+                  {j.drafts.map((d, di) => {
+                    const key = `${ji}.${di}`;
+                    return (
+                      <li key={di}>
+                        <button
+                          onClick={() => {
+                            setSel({ job: ji, draft: di });
+                            setPageIx(0);
+                          }}
+                          className={`w-full rounded px-2 py-1 text-left text-sm ${
+                            sel?.job === ji && sel.draft === di
+                              ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200"
+                              : "hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                          }`}
+                        >
+                          {edits[key]?.title ?? d.title}
+                          <span className="ml-1 text-xs text-zinc-400">
+                            {d.pages.length > 0 && `p${d.pages.join(",")}`}
+                            {d.song.sections.length > 0 && ` · ${d.song.sections.length} sections`}
+                          </span>
+                          {edited(key) && (
+                            <span className="ml-1 text-xs text-indigo-500">
+                              <Icon path={mdiPencil} />
+                            </span>
+                          )}
+                          {d.warnings.length > 0 && (
+                            <span className="ml-1 text-xs text-amber-600">({d.warnings.join("; ")})</span>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
           ))}
         </div>
 
-        {/* Preview */}
+        {/* Editor + source page */}
         <div className="min-w-0 flex-1 overflow-auto">
           {draft === undefined && jobs.length > 0 && (
             <div className="p-6 text-center text-sm text-zinc-500">
-              Pick a detected song to preview what the editor will see.
+              Pick a detected song to review and fix before importing.
             </div>
           )}
           {draft !== undefined && (
-            <div>
-              <div className="mb-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-                <span className="font-medium">{draft.title}</span>
-                {draft.authors.length > 0 && <span className="text-zinc-500">{draft.authors.join("; ")}</span>}
-                {draft.defaultKey !== null && <span className="text-zinc-500">key {draft.defaultKey}</span>}
-                {draft.capo !== null && <span className="text-zinc-500">capo {draft.capo}</span>}
-                {draft.ccliNumber !== null && <span className="text-zinc-500">CCLI {draft.ccliNumber}</span>}
+            <div className="flex h-full flex-col">
+              <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1">
+                <input
+                  className={`${input} min-w-40 font-medium`}
+                  value={edit.title}
+                  onChange={(e) => patchEdit({ title: e.target.value })}
+                  placeholder="title"
+                />
+                <input
+                  className={`${input} min-w-40`}
+                  value={edit.author}
+                  onChange={(e) => patchEdit({ author: e.target.value })}
+                  placeholder="author(s)"
+                />
+                {draft.defaultKey !== null && <span className="text-sm text-zinc-500">key {draft.defaultKey}</span>}
+                {draft.capo !== null && <span className="text-sm text-zinc-500">capo {draft.capo}</span>}
+                {draft.ccliNumber !== null && <span className="text-sm text-zinc-500">CCLI {draft.ccliNumber}</span>}
                 {job?.extraction?.usedOcr === true && (
                   <span className="rounded bg-amber-100 px-1.5 text-xs text-amber-800 dark:bg-amber-900 dark:text-amber-200">
                     OCR
@@ -235,50 +341,63 @@ export function PdfImportPage(): ReactNode {
                 )}
               </div>
 
-              {!compare && (
-                <pre className="min-h-96 rounded border border-zinc-200 bg-white p-4 font-mono text-sm whitespace-pre-wrap dark:border-zinc-800 dark:bg-zinc-900">
-                  {lyrics}
-                </pre>
-              )}
-
-              {compare && (
-                <div className="flex gap-3">
-                  <div className="flex-1">
-                    <div className="mb-1 flex items-center gap-2 text-xs text-zinc-500">
-                      Original
-                      {(job?.extraction?.pageImages.length ?? 0) > 1 && (
-                        <select
-                          className="rounded border border-zinc-300 bg-transparent px-1 dark:border-zinc-700"
-                          value={comparePage}
-                          onChange={(e) => setComparePage(Number(e.target.value))}
-                        >
-                          {job?.extraction?.pageImages.map((_, i) => (
-                            <option key={i} value={i}>
-                              page {i + 1}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                    </div>
-                    {job?.extraction?.pageImages[comparePage] !== undefined && (
+              <div className="flex min-h-0 flex-1 gap-3">
+                {/* Original page */}
+                <div className="flex min-w-0 flex-1 flex-col">
+                  <div className="mb-1 flex items-center gap-2 text-xs text-zinc-500">
+                    Original
+                    {images.length > 1 && (
+                      <select
+                        className="rounded border border-zinc-300 bg-transparent px-1 dark:border-zinc-700"
+                        value={pageIx}
+                        onChange={(e) => setPageIx(Number(e.target.value))}
+                      >
+                        {images.map((_, i) => (
+                          <option key={i} value={i}>
+                            page {i + 1}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  <div className="min-h-0 flex-1 overflow-auto">
+                    {pageImg !== undefined && (
                       <img
-                        src={job.extraction.pageImages[comparePage]}
-                        alt={`source page ${comparePage + 1}`}
+                        src={pageImg}
+                        alt={`source page ${pageIx + 1}`}
                         className="w-full rounded border border-zinc-200 dark:border-zinc-800"
                       />
                     )}
                   </div>
-                  <div className="flex-1">
-                    <div className="mb-1 text-xs text-zinc-500">Interpreted (PraiseSuite print)</div>
-                    <iframe
-                      title="interpreted sheet"
-                      srcDoc={sheet}
-                      sandbox=""
-                      className="h-[1100px] w-full rounded border border-zinc-200 bg-white dark:border-zinc-800"
+                </div>
+
+                {/* Lyrics editor ↔ rendered sheet (toggled) */}
+                {!showRender && (
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <div className="mb-1 text-xs text-zinc-500">
+                      Lyrics — edit in OpenSong notation ([V1] sections, . chord rows)
+                    </div>
+                    <textarea
+                      className="min-h-0 flex-1 resize-none overflow-auto rounded border border-zinc-200 bg-white p-3 font-mono text-sm whitespace-pre dark:border-zinc-800 dark:bg-zinc-900"
+                      wrap="off"
+                      spellCheck={false}
+                      value={edit.lyrics}
+                      onChange={(e) => patchEdit({ lyrics: e.target.value })}
                     />
                   </div>
-                </div>
-              )}
+                )}
+                {showRender && (
+                  <div className="flex min-w-0 flex-1 flex-col">
+                    <div className="mb-1 text-xs text-zinc-500">Rendered</div>
+                    <iframe
+                      title="rendered sheet"
+                      srcDoc={sheet}
+                      sandbox=""
+                      className="min-h-0 flex-1 w-full rounded border border-zinc-200 bg-white dark:border-zinc-800"
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
