@@ -267,13 +267,23 @@ export function PdfImportPage(): ReactNode {
                 </p>
               </div>
             )}
-            {job?.status === "extracting" && (
-              <div className="text-xs text-zinc-500">
-                <Icon path={mdiTextSearch} /> {job.progress}
-              </div>
+            {jobs.map(
+              (j, ji) =>
+                (j.status === "extracting" || j.status === "queued") && (
+                  <div key={ji} className="rounded border border-zinc-200 p-2 text-xs text-zinc-500 dark:border-zinc-800">
+                    <div className="font-medium text-zinc-700 dark:text-zinc-300">{j.fileName}</div>
+                    <Icon path={mdiTextSearch} /> {j.progress || "queued"}
+                  </div>
+                ),
             )}
-            {job?.status === "error" && (
-              <div className="text-xs text-red-600">{job.error}</div>
+            {jobs.map(
+              (j, ji) =>
+                j.status === "error" && (
+                  <div key={ji} className="rounded border border-red-200 p-2 text-xs text-red-600 dark:border-red-900">
+                    <div className="font-medium">{j.fileName}</div>
+                    {j.error}
+                  </div>
+                ),
             )}
             {images.map((img, i) => (
               <button
@@ -302,7 +312,9 @@ export function PdfImportPage(): ReactNode {
         <div className="min-w-0 flex-1 overflow-auto">
           {draft === undefined && jobs.length > 0 && (
             <div className="p-6 text-center text-sm text-zinc-500">
-              Pick a detected song to review and fix before importing.
+              {jobs.some((j) => j.status === "extracting" || j.status === "queued")
+                ? `Extracting — ${jobs.find((j) => j.status === "extracting")?.fileName ?? ""} ${jobs.find((j) => j.status === "extracting")?.progress ?? ""}`
+                : "Pick a detected song to review and fix before importing."}
             </div>
           )}
           {draft !== undefined && (
