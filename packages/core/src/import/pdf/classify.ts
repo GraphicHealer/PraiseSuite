@@ -18,6 +18,8 @@ export interface PdfTextSpan {
    *  carries a key, group by it instead of re-clustering on y (wavy scan
    *  baselines otherwise split one printed line into several). */
   lineKey?: string | undefined;
+  /** Tesseract word confidence (0-100) — OCR spans only. */
+  confidence?: number | undefined;
 }
 
 export interface PdfPageText {
@@ -87,6 +89,16 @@ function isChordLike(t: string): boolean {
 const BAR_TOKEN = /^[|¦‖:]+$/;
 type TokKind = "chord" | "bar" | "note" | "other";
 
+// Real short words protected from the low-confidence OCR drop — junk reads
+// are almost never these. Meta keywords likewise (tempo/time/key lines).
+const COMMON_SHORT = new Set(
+  "a i o am an as at be by do go he if in is it me my no of oh on or so to up us we ye all and are but can day for god had has her him his how its joy let lot man may men new nor not now off old one our out own put ran say see she son the thy too two use war was way who why yet you his king lord love name come sing life holy here hear near down into upon will with your".split(
+    " ",
+  ),
+);
+const META_WORD =
+  /^(tempo|time|key|ccli|license|songselect|copyright|verse|chorus|bridge|intro|outro|ending|instrumental|interlude|pre-?chorus|tag|reprise)$/i;
+
 /**
  * Classify a row token, normalizing the font quirks this sheet family
  * produces: "¢"→"C", "ICsus"→"Csus" (bar glyph fused to the chord),
@@ -137,7 +149,11 @@ const SECTION_WORDS: [RegExp, string][] = [
 const COMPACT_LABEL = /^([vtp]\d*|[cb])$/i;
 
 function sectionLabel(text: string): string | null {
-  const t = text.replace(/[()[\]]/g, "").trim();
+  // Leading bar glyphs are OCR noise on boxed section headers ("| BRIDGE1").
+  const t = text
+    .replace(/^[|¦‖\s:]+/, "")
+    .replace(/[()[\]]/g, "")
+    .trim();
   for (const [re, label] of SECTION_WORDS) {
     const m = re.exec(t);
     // m[0]'s trailing "\s*" is padding, not coverage — "Chorus G" must not
@@ -198,9 +214,42 @@ function linesOf(page: PdfPageText): DocLine[] {
         if (/^\s+$/.test(p)) {
           off += p.length;
         } else {
-          // A lone "0" is never meaningful on OCR — not a Nashville number
-          // (1-7), just a misread speck. Keep the offset accounting.
-          if (!(page.ocr === true && /^0+$/.test(p))) {
+          // OCR noise: a lone "0" is never meaningful (not a Nashville
+          // number); tokens with no alphanumeric or bar character are
+          // photocopy speckle ("©", "~~"); 2-4-char consonant clusters that
+          // aren't chords are speckle-dot reads ("ET", "SRR", "Ks"); and
+          // low-confidence short tokens that aren't words/chords are scan
+          // noise ("RE", "Fon", "ELA" — the diagram-box region).
+          const junk =
+            page.ocr === true &&
+            (/^0+$/.test(p) ||
+              // "¢"/"©" survive — they're C-chord reads remapped downstream.
+              !/[A-Za-z0-9|¢©]/.test(p) ||
+              // Digit-bearing clusters ("1b", "(10") are section numbers
+              // and directionals, not speckle.
+              (/^[^aeiouyAEIOUY\d\s]{2,4}$/.test(p) &&
+                !/^\(/.test(p) &&
+                !isChordLike(p) &&
+                !BAR_TOKEN.test(p)) ||
+              ((s.confidence ?? 100) < 60 &&
+                p !== "¢" &&
+                p !== "©" &&
+                !isChordLike(p) &&
+                !BAR_TOKEN.test(p) &&
+                !/^[\d./]+$/.test(p) &&
+                !/^\d+(x|st|nd|rd|th)?$/i.test(p) &&
+                !META_WORD.test(p) &&
+                !COMMON_SHORT.has(p.toLowerCase().replace(/[^a-z]/g, "")) &&
+                (p.length <= 4 ||
+                  // Longer junk reads carry digits or are mostly caps
+                  // ("6CREEL.", "CREEL."); real fused words are lowercase.
+                  (p.length <= 8 &&
+                    (/^\d/.test(p) ||
+                      (() => {
+                        const alpha = p.replace(/[^A-Za-z]/g, "").length;
+                        return alpha >= 4 && p.replace(/[^A-Z]/g, "").length / alpha >= 0.6;
+                      })())))));
+          if (!junk) {
             tokens.push({ text: p, x: s.x + charW * off, w: charW * p.length });
           }
           off += p.length;
@@ -278,32 +327,73 @@ function bodySize(lines: DocLine[]): number {
   return best;
 }
 
-/** Find a vertical gutter splitting a page into 2 columns (songbook layout). */
+/**
+ * Find the x of a vertical column boundary (two-column sheet layout).
+ * Sweep x through the page; a column boundary is where almost no text
+ * crosses — words sit strictly left or right. This tolerates speckle-junk
+ * words floating in the gutter that a "widest empty band" search rejects.
+ */
 function columnSplit(page: PdfPageText): number | null {
   const body = page.spans.filter((s) => s.text.trim() !== "");
   if (body.length < 24) return null;
   const ys = body.map((s) => s.y);
   const top = Math.min(...ys);
   const bottom = Math.max(...body.map((s) => s.y + s.height));
+  if (bottom - top < page.height * 0.3) return null;
   const W = page.width;
-  // A gutter must span essentially the full text height and be reasonably wide.
-  const step = Math.max(4, W / 60);
+  // Score only mid-page spans — titles, logos and footers legitimately
+  // cross the gutter and would poison the count.
+  const span = bottom - top;
+  const zone = body.filter(
+    (s) => s.y + s.height > top + span * 0.12 && s.y < bottom - span * 0.06,
+  );
+  const scored = zone.length >= 16 ? zone : body;
+  const maxCross = Math.max(2, scored.length * 0.04);
+
+  // x-coverage: number of scored spans covering each x. A column boundary
+  // minimizes coverage. Sweep via start/end edge events.
+  const ev: { x: number; d: number }[] = [];
+  for (const s of scored) {
+    ev.push({ x: s.x, d: 1 }, { x: s.x + s.width, d: -1 });
+  }
+  ev.sort((a, b) => a.x - b.x || b.d - a.d);
+  let cov = 0;
+  let ei = 0;
+  // A gutter is a SUSTAINED low-coverage region, not a point — take the
+  // longest contiguous run of qualifying x positions and split at its
+  // middle. Junk words at the gutter edges can't shrink it.
+  let runStart = -1;
   let best: { x: number; w: number } | null = null;
-  for (let x = W * 0.25; x <= W * 0.75; x += step) {
-    for (const w of [8, 12, 18, 24, 30, 40]) {
-      const left = body.filter((s) => s.x + s.width <= x);
-      const right = body.filter((s) => s.x >= x + w);
-      if (left.length < 8 || right.length < 8 || left.length + right.length < body.length * 0.98)
-        continue;
-      const gapSpans = body.filter((s) => s.x < x + w && s.x + s.width > x);
-      // Header/footer rows legitimately span the gutter — tolerate a few.
-      if (gapSpans.length > body.length * 0.05) continue;
-      if (bottom - top < page.height * 0.3) continue;
-      const score = w;
-      if (best === null || score > best.w) best = { x, w: score };
+  const step = Math.max(2, W / 200);
+  for (let x = W * 0.3; x <= W * 0.7 + step; x += step) {
+    if (x <= W * 0.7) {
+      while (ei < ev.length && ev[ei]!.x <= x) {
+        cov += ev[ei]!.d;
+        ei++;
+      }
+    }
+    const ok =
+      x <= W * 0.7 &&
+      cov <= maxCross &&
+      scored.filter((s) => s.x + s.width <= x).length >= 8 &&
+      scored.filter((s) => s.x >= x).length >= 8;
+    if (ok) {
+      if (runStart < 0) runStart = x;
+    } else if (runStart >= 0) {
+      const w = x - step - runStart;
+      if (best === null || w > best.w) best = { x: (runStart + x - step) / 2, w };
+      runStart = -1;
     }
   }
-  return best !== null ? best.x + best.w / 2 : null;
+  if (best === null || best.w < W * 0.03) return null;
+  // Both sides must hold real content across multiple y-levels — not a
+  // single sparse row gap.
+  const rows = (side: PdfTextSpan[]) =>
+    new Set(side.map((s) => Math.round(s.y / 10))).size;
+  const leftS = scored.filter((s) => s.x + s.width <= best.x);
+  const rightS = scored.filter((s) => s.x >= best.x);
+  if (rows(leftS) < 3 || rows(rightS) < 3) return null;
+  return best.x;
 }
 
 /** Split a draft's body text into (title, authors, metadata, lyric-lines). */
@@ -587,7 +677,9 @@ function anchorChords(
 function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
   const meta: Meta = { authors: [], key: null, capo: null, tempo: null, timeSignature: null, ccli: null, copyright: null };
   const warnings: string[] = [];
-  const lines = [...d.lines].sort((a, b) => a.page - b.page || a.y - b.y);
+  // Lines arrive in reading order (page, then column-block, then y) —
+  // re-sorting by y would interleave two-column pages back together.
+  const lines = d.lines;
 
   // Header zone: metadata lines before the first body-ish line.
   let bodyStart = 0;
@@ -697,7 +789,7 @@ function buildSong(d: Draft, fileTitle: string): PdfSongDraft {
       // Bottom-of-page boilerplate that survived OCR garbling — "Liceuse",
       // "SongSeIect", stray rights lines — never lyric content.
       (l.y > 0.85 * l.pageH &&
-        /\blicen[cs]e\b|\breserved\b|songselect|terms of use|\bccl|\bwww\.|©|\(c\)|no part|duplicat|permission/i.test(
+        /\blicen[cs]e\b|\breserved\b|songselect|terms of use|\bccl|\bwww\.|©|\(c\)|no part|duplicat|permission|designee|admin\.?|publisher|copyright/i.test(
           l.text,
         ))
     )
@@ -933,7 +1025,8 @@ export function classifyPdfPages(pages: readonly PdfPageText[], fileName: string
       // linesOf first would merge both columns' tokens into one line.
       const left: PdfPageText = { ...page, spans: page.spans.filter((s) => s.x < gutter) };
       const right: PdfPageText = { ...page, spans: page.spans.filter((s) => s.x >= gutter) };
-      all.push(...linesOf(left), ...linesOf(right));
+      const L = linesOf(left), R = linesOf(right);
+      all.push(...L, ...R);
     }
   }
   const drafts = segment(all, fileTitle);
