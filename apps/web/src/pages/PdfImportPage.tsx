@@ -14,7 +14,6 @@ import {
   mdiFilePdfBox,
   mdiFileMultipleOutline,
   mdiImport,
-  mdiPencil,
   mdiTextSearch,
 } from "@mdi/js";
 import { api, type ImportReport } from "../api.js";
@@ -242,71 +241,61 @@ export function PdfImportPage(): ReactNode {
       )}
 
       <div className="flex min-h-0 flex-1 gap-4">
-        {/* File + detected-song list */}
-        <div className="w-64 shrink-0 overflow-auto">
-          {jobs.length === 0 && (
-            <div className="rounded border border-dashed border-zinc-300 p-6 text-center text-sm text-zinc-500 dark:border-zinc-700">
-              <Icon path={mdiFilePdfBox} />
-              <p className="mt-2">
-                Drop one or more chord-sheet PDFs here. OpenSong prints and SongSelect charts are
-                read from the text layer; scanned pages go through OCR.
-              </p>
-            </div>
+        {/* Page thumbnails + song jump (PDF-reader style sidebar) */}
+        <div className="flex w-40 shrink-0 flex-col overflow-hidden">
+          {readyDrafts.length > 0 && (
+            <select
+              className={`${input} mb-2 w-full truncate`}
+              value={flatIx}
+              onChange={(e) => goFlat(Number(e.target.value))}
+            >
+              {readyDrafts.map((x, ix) => (
+                <option key={ix} value={ix}>
+                  {x.j.fileName.replace(/\.pdf$/i, "")} — {edits[`${x.ji}.${x.di}`]?.title ?? x.d.title}
+                  {edited(`${x.ji}.${x.di}`) ? " ✎" : ""}
+                </option>
+              ))}
+            </select>
           )}
-          {jobs.map((j, ji) => (
-            <div key={ji} className="mb-2 rounded border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
-              <div className="flex items-center gap-1.5 text-sm font-medium">
-                <Icon path={mdiFilePdfBox} /> {j.fileName}
+          <div className="min-h-0 flex-1 space-y-2 overflow-auto pr-0.5">
+            {jobs.length === 0 && (
+              <div className="rounded border border-dashed border-zinc-300 p-4 text-center text-xs text-zinc-500 dark:border-zinc-700">
+                <Icon path={mdiFilePdfBox} />
+                <p className="mt-2">
+                  Drop one or more chord-sheet PDFs here. OpenSong prints and SongSelect charts are
+                  read from the text layer; scanned pages go through OCR.
+                </p>
               </div>
-              {j.status === "extracting" && (
-                <div className="mt-1 text-xs text-zinc-500">
-                  <Icon path={mdiTextSearch} /> {j.progress}
-                </div>
-              )}
-              {j.status === "error" && (
-                <div className="mt-1 text-xs text-red-600">{j.error}</div>
-              )}
-              {j.status === "ready" && (
-                <ul className="mt-2 space-y-1">
-                  {j.drafts.length === 0 && (
-                    <li className="text-xs text-amber-600">no songs detected</li>
-                  )}
-                  {j.drafts.map((d, di) => {
-                    const key = `${ji}.${di}`;
-                    return (
-                      <li key={di}>
-                        <button
-                          onClick={() => {
-                            setSel({ job: ji, draft: di });
-                            setPageIx(0);
-                          }}
-                          className={`w-full rounded px-2 py-1 text-left text-sm ${
-                            sel?.job === ji && sel.draft === di
-                              ? "bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200"
-                              : "hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                          }`}
-                        >
-                          {edits[key]?.title ?? d.title}
-                          <span className="ml-1 text-xs text-zinc-400">
-                            {d.pages.length > 0 && `p${d.pages.join(",")}`}
-                            {d.song.sections.length > 0 && ` · ${d.song.sections.length} sections`}
-                          </span>
-                          {edited(key) && (
-                            <span className="ml-1 text-xs text-indigo-500">
-                              <Icon path={mdiPencil} />
-                            </span>
-                          )}
-                          {d.warnings.length > 0 && (
-                            <span className="ml-1 text-xs text-amber-600">({d.warnings.join("; ")})</span>
-                          )}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              )}
-            </div>
-          ))}
+            )}
+            {job?.status === "extracting" && (
+              <div className="text-xs text-zinc-500">
+                <Icon path={mdiTextSearch} /> {job.progress}
+              </div>
+            )}
+            {job?.status === "error" && (
+              <div className="text-xs text-red-600">{job.error}</div>
+            )}
+            {images.map((img, i) => (
+              <button
+                key={i}
+                onClick={() => setPageIx(i)}
+                className={`block w-full rounded border p-0.5 text-center ${
+                  pageIx === i
+                    ? "border-indigo-500 ring-1 ring-indigo-500"
+                    : "border-zinc-200 hover:border-zinc-400 dark:border-zinc-800"
+                }`}
+              >
+                <img src={img} alt={`page ${i + 1}`} className="w-full rounded-sm bg-white" />
+                <span className="text-xs text-zinc-500">page {i + 1}</span>
+              </button>
+            ))}
+            {job?.status === "ready" && job.drafts.length === 0 && (
+              <div className="text-xs text-amber-600">no songs detected</div>
+            )}
+            {draft !== undefined && draft.warnings.length > 0 && (
+              <div className="text-xs text-amber-600">({draft.warnings.join("; ")})</div>
+            )}
+          </div>
         </div>
 
         {/* Editor + source page */}
@@ -344,21 +333,8 @@ export function PdfImportPage(): ReactNode {
               <div className="flex min-h-0 flex-1 gap-3">
                 {/* Original page */}
                 <div className="flex min-w-0 flex-1 flex-col">
-                  <div className="mb-1 flex items-center gap-2 text-xs text-zinc-500">
-                    Original
-                    {images.length > 1 && (
-                      <select
-                        className="rounded border border-zinc-300 bg-transparent px-1 dark:border-zinc-700"
-                        value={pageIx}
-                        onChange={(e) => setPageIx(Number(e.target.value))}
-                      >
-                        {images.map((_, i) => (
-                          <option key={i} value={i}>
-                            page {i + 1}
-                          </option>
-                        ))}
-                      </select>
-                    )}
+                  <div className="mb-1 text-xs text-zinc-500">
+                    Original{images.length > 1 ? ` — page ${pageIx + 1} of ${images.length}` : ""}
                   </div>
                   <div className="min-h-0 flex-1 overflow-auto">
                     {pageImg !== undefined && (
